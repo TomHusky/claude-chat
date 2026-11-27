@@ -1,8 +1,8 @@
 {
   "name": "claude-chat",
   "displayName": "ClaudeCopilot",
-  "description": "Copilot-style chat panel powered by your local Claude Code CLI",
-  "version": "0.1.386",
+  "description": "Copilot-style chat panel powered by Claude Code CLI, locally or through Herdr",
+  "version": "0.1.387",
   "publisher": "local",
   "icon": "media/icon.png",
   "license": "MIT",
@@ -89,9 +89,9 @@
         "icon": "media/icon.svg"
       },
       {
-        "command": "claude-chat.slsConfig",
-        "title": "Claude: SLS 日志配置",
-        "icon": "$(database)"
+        "command": "claude-chat.remoteConfig",
+        "title": "Claude: 远端 Claude 设置",
+        "icon": "$(settings-gear)"
       },
       {
         "command": "claude-chat.qqConfig",
@@ -125,7 +125,7 @@
           "group": "navigation@1"
         },
         {
-          "command": "claude-chat.slsConfig",
+          "command": "claude-chat.remoteConfig",
           "when": "view == claude-chat.chatView",
           "group": "navigation@2"
         },
@@ -186,6 +186,30 @@
           "type": "string",
           "default": "claude",
           "description": "Path to the `claude` CLI executable. Use an absolute path if it is not on your PATH."
+        },
+        "claudeChat.remoteClaudeMachine": {
+          "type": "string",
+          "default": "",
+          "scope": "machine",
+          "markdownDescription": "Herdr 已添加的远端机器名称。填写后，原 ClaudeCopilot 聊天面板使用该机器的 Claude CLI。留空使用本机。修改后重新加载窗口。"
+        },
+        "claudeChat.remoteClaudeCwd": {
+          "type": "string",
+          "default": "",
+          "scope": "machine-overridable",
+          "description": "远端 Claude CLI 的工作目录。填写远端绝对路径，留空使用远端用户目录。"
+        },
+        "claudeChat.remoteClaudePath": {
+          "type": "string",
+          "default": "claude",
+          "scope": "machine",
+          "markdownDescription": "远端的 `claude` 可执行文件。远端 Herdr 的 PATH 找不到时填写远端绝对路径。"
+        },
+        "claudeChat.herdrCorePath": {
+          "type": "string",
+          "default": "",
+          "scope": "machine",
+          "markdownDescription": "本机 `herdr-core` 可执行文件的绝对路径。留空时从 Herdr 的默认安装位置和 PATH 查找。"
         },
         "claudeChat.model": {
           "type": "string",
@@ -287,11 +311,6 @@
           "default": 60,
           "minimum": 0,
           "description": "任务执行时长达到该秒数才推送完成通知（默认 60 秒）；等待输入的提醒同用此阈值——距你上次操作超过该秒数才推。"
-        },
-        "claudeChat.pythonPath": {
-          "type": "string",
-          "default": "",
-          "description": "SLS 日志查询引擎首次初始化时使用的 python3 解释器路径。留空则用 PATH 里的 python3（用于创建 ~/sls-tools/venv 并安装 aliyun-log-python-sdk）。"
         }
       }
     }

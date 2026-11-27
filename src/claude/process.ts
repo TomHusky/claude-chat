@@ -1,11 +1,12 @@
 // SDK 是 ESM-only：类型走 import type（编译期擦除），运行时在 start() 里动态
 // import（esbuild 打包时会内联进 bundle，宿主侧无需真实 ESM 解析）。
-import type { Options, Query, PermissionResult, SDKUserMessage } from "@anthropic-ai/claude-agent-sdk" with { "resolution-mode": "import" };
+import type { Options, Query, PermissionResult, SDKUserMessage, SpawnOptions, SpawnedProcess } from "@anthropic-ai/claude-agent-sdk" with { "resolution-mode": "import" };
 import { randomUUID } from "node:crypto";
 import { contextWindowFor, PermissionSuggestionView, ToWebview } from "../shared";
 
 export interface ClaudeProcessOptions {
   claudePath: string;
+  spawnRemote?: (options: SpawnOptions, stderr: (text: string) => void) => SpawnedProcess;
   cwd: string;
   model?: string;
   effort?: string;
@@ -48,6 +49,8 @@ export interface ClaudeProcessHooks {
   onSessionId: (id: string, resumed: boolean) => void;
   /** Process exited. */
   onClose: (code: number | null) => void;
+  /** All-model weekly quota reported with a model response. */
+  onWeeklyUsage?: (percent: number, resetsAt: number) => void;
   /** 工具执行前（SDK PreToolUse hook，被 await）：宿主用来把编辑器里的脏文档落盘。
    *  可选；抛错/超时都不拦工具。 */
   onPreTool?: (toolName: string, input: Record<string, unknown>) => Promise<void>;
@@ -123,7 +126,7 @@ export class ClaudeProcess {
   }
 
   get isExited(): boolean {
-    return this.exited;
+    return this.exited || this.disposed;
   }
 
   /** 启动 SDK 会话。注意：直接 query() 会把 spawn 推迟到第一条消息（实测 init
@@ -153,7 +156,10 @@ export class ClaudeProcess {
   private async startInnerUnsafe(): Promise<void> {
     const { startup } = await import("@anthropic-ai/claude-agent-sdk");
     const options: Options = {
-      pathToClaudeCodeExecutable: this.resolveCli(),
+      pathToClaudeCodeExecutable: this.opts.spawnRemote ? this.opts.claudePath : this.resolveCli(),
+      spawnClaudeCodeProcess: this.opts.spawnRemote ? (options) => this.opts.spawnRemote!(options, (data) => {
+        this.stderrTail = (this.stderrTail + data).slice(-4096);
+      }) : undefined,
       cwd: this.opts.cwd,
       includePartialMessages: true,
       // 工具执行前的同步点。tool_input 事件是 assistant 消息到达时发的、不阻塞，
@@ -478,6 +484,30 @@ export class ClaudeProcess {
     await this.q.setModel(model || undefined);
   }
 
+  /** Keep the live CLI from writing its cached title over a transcript rename. */
+  async prepareSessionRename(sessionId: string, title: string): Promise<void> {
+    await this.startPromise;
+    if (this.isExited) return;
+    // The SDK implements this control request, but its public Query type omits it.
+    const query = this.q as (Query & { renameSession?(title: string, sessionId: string): Promise<void> }) | undefined;
+    if (title && typeof query?.renameSession === "function") {
+      try {
+        await query.renameSession(title, sessionId);
+        return;
+      } catch (error) {
+        if (this.isExited) return;
+        if (!/(?:unsupported|unknown) control[_ ]request|rename_session is not supported/i.test(String(error))) {
+          throw error;
+        }
+      }
+    }
+    // The CLI control request requires a nonempty title. For clearing a title
+    // or using an older CLI, let the next resume load the name from disk.
+    if (this.inflight > 0) throw new Error("请等当前回复结束后再改名。");
+    await this.disposeAndWait();
+    if (!this.exited) throw new Error("Claude 进程还在退出，请稍后重试。");
+  }
+
   private pendingMode?: string;
   private pendingModel?: string;
   /** 握手期切过的权限模式——init 事件上报时用它盖掉 CLI 报的 spawn 时旧值。 */
@@ -732,6 +762,11 @@ export class ClaudeProcess {
 
   private handleRateLimit(ev: any): void {
     const info = ev.rate_limit_info ?? {};
+    const week = info.unifiedWindows?.seven_day;
+    if (typeof week?.utilization === "number" && Number.isFinite(week.utilization) && week.utilization >= 0
+      && typeof week.resetsAt === "number" && Number.isFinite(week.resetsAt)) {
+      this.hooks.onWeeklyUsage?.(Math.round(week.utilization * 100), week.resetsAt);
+    }
     const status = info.status;
     let level: "warning" | "exhausted" | undefined;
     if (status === "rejected" || status === "exhausted") level = "exhausted";

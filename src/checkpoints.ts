@@ -24,7 +24,9 @@ interface Checkpoint {
   truncateLine: number;
 }
 
-const MAX_SNAPSHOT_BYTES = 2 * 1024 * 1024;
+export const MAX_SNAPSHOT_BYTES = 2 * 1024 * 1024;
+
+type RestoreResult = { restoredFiles: number; skipped: string[]; userText: string; truncateLine: number };
 /** Oldest checkpoints beyond this are pruned (their earliest-baseline role for
  *  the changed-files panel passes to the next snapshot). Keeps globalStorage
  *  from growing without bound: each checkpoint can hold full file contents. */
@@ -113,6 +115,14 @@ export class CheckpointManager {
     this.persistSoon();
   }
 
+  snapshotRemote(absPath: string, value: { text: string | null } | { skipped: true }): void {
+    const cp = this.current();
+    if (!cp || cp.files.some((f) => f.path === absPath) || cp.skipped?.includes(absPath)) return;
+    if ("text" in value) cp.files.push({ path: absPath, content: value.text });
+    else (cp.skipped ??= []).push(absPath);
+    this.persistSoon();
+  }
+
   list(): CheckpointSummary[] {
     return this.checkpoints.map((c) => ({
       id: c.id,
@@ -186,9 +196,12 @@ export class CheckpointManager {
    * turn, and drop that checkpoint and everything after it.
    * Returns the number of files reverted.
    */
-  restore(checkpointId: string): { restoredFiles: number; skipped: string[]; userText: string; truncateLine: number } | undefined {
+  restore(checkpointId: string): RestoreResult | undefined;
+  restore(checkpointId: string, write: (path: string, content: string | null) => Promise<boolean>): Promise<RestoreResult | undefined>;
+  restore(checkpointId: string, write?: (path: string, content: string | null) => Promise<boolean>):
+    RestoreResult | undefined | Promise<RestoreResult | undefined> {
     const idx = this.checkpoints.findIndex((c) => c.id === checkpointId);
-    if (idx < 0) return undefined;
+    if (idx < 0) return write ? Promise.resolve(undefined) : undefined;
     const truncateLine = this.checkpoints[idx].truncateLine;
     // Files we could never snapshot (large/binary) keep Claude's edits — collect
     // them so the caller can tell the user instead of claiming a full revert.
@@ -211,6 +224,25 @@ export class CheckpointManager {
     // files whose only snapshot lived in a pruned turn must revert to baseline.
     if (idx === 0) for (const [p, c] of this.baseline) if (!target.has(p)) target.set(p, c);
 
+    const complete = (restoredFiles: number): RestoreResult => {
+      const userText = this.checkpoints[idx].userText;
+      this.checkpoints = this.checkpoints.slice(0, idx);
+      if (idx === 0) {
+        this.baseline.clear();
+        this.baselineSkipped.clear();
+      }
+      this.persist();
+      return { restoredFiles, skipped: [...skippedSet], userText, truncateLine };
+    };
+
+    if (write) return (async () => {
+      let restored = 0;
+      for (const [file, content] of target) {
+        try { if (await write(file, content)) restored++; } catch { skippedSet.add(file); }
+      }
+      return complete(restored);
+    })();
+
     let restored = 0;
     for (const [p, content] of target) {
       try {
@@ -229,16 +261,7 @@ export class CheckpointManager {
       }
     }
 
-    const userText = this.checkpoints[idx].userText;
-    this.checkpoints = this.checkpoints.slice(0, idx);
-    // Everything at/after idx is undone; if we went all the way back, the
-    // baseline has been applied to disk and is no longer pending.
-    if (idx === 0) {
-      this.baseline.clear();
-      this.baselineSkipped.clear();
-    }
-    this.persist();
-    return { restoredFiles: restored, skipped: [...skippedSet], userText, truncateLine };
+    return complete(restored);
   }
 
   /** 合成还原点（该轮没有文件快照）回退对话时用：截点及之后的真实还原点随被丢弃

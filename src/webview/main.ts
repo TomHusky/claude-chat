@@ -117,13 +117,8 @@ const messagesEl = $("messages");
 const inputEl = $<HTMLTextAreaElement>("input");
 const sendBtn = $<HTMLButtonElement>("btn-send");
 const stopBtn = $<HTMLButtonElement>("btn-stop");
-const slsToggleBtn = $<HTMLButtonElement>("sls-toggle-btn");
-let slsOn = false;
-function setSlsOn(on: boolean) {
-  slsOn = on;
-  slsToggleBtn.classList.toggle("on", on);
-}
-slsToggleBtn.onclick = () => setSlsOn(!slsOn);
+const folderSyncBtn = document.querySelector<HTMLButtonElement>("#btn-sync-folders");
+const folderSyncLabel = folderSyncBtn?.querySelector(".pick-label");
 const queueHint = $("queue-hint");
 const PLACEHOLDER_IDLE = inputEl.placeholder;
 const PLACEHOLDER_BUSY = "任务进行中 · 回车将内容加入等待队列";
@@ -214,7 +209,7 @@ function ensureAssistant(): HTMLElement {
   return assistantEl.querySelector(".msg-body") as HTMLElement;
 }
 
-function finalizeTurn() {
+function finalizeTurn(durationMs?: number) {
   flushThinkNode(); // 以思考收尾的轮次（如中断）也要把节点落下
   finalizeLive();
   removeWorking();
@@ -242,9 +237,9 @@ function finalizeTurn() {
       );
       if (last && firstContent !== last) last.classList.add("summary-node");
       endTimelineAtLastNode(assistantEl); // stop the line at the last node
-      // Footer: a row of borderless icon buttons under the reply.
+      // Footer: reply actions and elapsed time.
       if (!body.querySelector(".msg-actions")) {
-        body.appendChild(buildReplyActions(assistantEl));
+        body.appendChild(buildReplyActions(assistantEl, userStopped ? undefined : durationMs));
       }
     }
   }
@@ -584,7 +579,12 @@ function renderUsage(sessionPct?: number, sessionReset?: string, weekPct?: numbe
   const parts: string[] = [];
   if (typeof sessionPct === "number") parts.push(item("会话", sessionPct));
   if (typeof weekPct === "number") parts.push(item("周", weekPct));
-  if (!parts.length) return;
+  if (!parts.length) {
+    usagePill.classList.add("hidden");
+    usageMenu.classList.add("hidden");
+    refitComposer();
+    return;
+  }
   usagePill.classList.remove("hidden");
   const peak = Math.max(sessionPct ?? 0, weekPct ?? 0);
   usagePill.style.setProperty("--u-color", peak >= 90 ? "#e5534b" : peak >= 70 ? "#e0a33e" : "var(--vscode-textLink-foreground, #4a9eff)");
@@ -795,7 +795,6 @@ function openMsgNav() {
   const host = messagesEl.parentElement as HTMLElement;
   const hr = host.getBoundingClientRect();
   const br = qbNavBtn.getBoundingClientRect();
-  msgNav.style.top = `${br.bottom - hr.top + 6}px`;
   msgNav.style.right = `${Math.max(8, hr.right - br.right)}px`;
   qbNavBtn.classList.add("on");
   syncNavActive();
@@ -976,7 +975,7 @@ window.addEventListener("message", (ev: MessageEvent<ToWebview>) => {
       // A turn the user cancelled is not a failure: no red rim.
       if (userStopped) setGlow("idle");
       else setGlow(m.isError ? "error" : "done");
-      finalizeTurn();
+      finalizeTurn(compacting ? undefined : m.durationMs);
       // 压缩的收尾也是一个普通 result。只靠 compacted 复位的话，压缩失败、或
       // 会话太小 CLI 直接跳过压缩（实测此时不发 compact_boundary）时，
       // 仪表盘会永远转圈且再也点不动。
@@ -990,6 +989,14 @@ window.addEventListener("message", (ev: MessageEvent<ToWebview>) => {
       break;
     case "usage":
       renderUsage(m.sessionPct, m.sessionReset, m.weekPct, m.weekReset, m.weekModelPct, m.weekModelName);
+      break;
+    case "folder_sync":
+      if (folderSyncBtn && folderSyncLabel) {
+        folderSyncBtn.disabled = m.running;
+        folderSyncBtn.setAttribute("aria-busy", String(m.running));
+        folderSyncLabel.textContent = m.running ? "同步中…" : "双机同步";
+        refitComposer();
+      }
       break;
     case "compacting":
       compacting = true;
@@ -1025,12 +1032,6 @@ window.addEventListener("message", (ev: MessageEvent<ToWebview>) => {
     case "notice":
       if (m.message) appendNotice(m.message, "info");
       break;
-    case "prefill":
-      inputEl.value = m.text;
-      autoResize();
-      inputEl.focus();
-      inputEl.dispatchEvent(new Event("input"));
-      break;
     case "load_history":
       loadHistory(m.items, m.checkpoints, m.sessionId);
       updateQuestionBar(); // 短历史不触发滚动事件，主动对一次
@@ -1048,10 +1049,6 @@ window.addEventListener("message", (ev: MessageEvent<ToWebview>) => {
       currentMode = m.permissionMode || "default";
       currentModel = m.model || "";
       currentEffort = m.effort || "";
-      if (m.slsConfigured !== undefined) {
-        slsToggleBtn.classList.toggle("hidden", !m.slsConfigured);
-        if (!m.slsConfigured) setSlsOn(false);
-      }
       syncPickers();
       break;
     case "context_added":
@@ -1921,7 +1918,11 @@ function renderHistory(showAll: boolean) {
   // 改为按身份匹配：还原点存了发起它的那条提问原文（userText），顺序扫描用户
   // 消息找同文本的那条。匹配不上的还原点宁可不画分割线，也绝不错位。
   const userTexts: string[] = [];
-  for (const it of items) if (it.type === "user") userTexts.push((it.text || "").trim());
+  const userHasImages: boolean[] = [];
+  for (const it of items) if (it.type === "user") {
+    userTexts.push((it.text || "").trim());
+    userHasImages.push(!!it.images?.length);
+  }
   const userTotal = userTexts.length;
   const cpByOrdinal = new Map<number, { id: string; synthetic?: boolean }>();
   {
@@ -1931,7 +1932,7 @@ function renderHistory(showAll: boolean) {
       if (!want) continue;
       let hit = -1;
       for (let k = from; k < userTotal; k++) {
-        if (userTexts[k] === want) { hit = k; break; }
+        if (userTexts[k] === want || (want === "(图片)" && !userTexts[k] && userHasImages[k])) { hit = k; break; }
       }
       if (hit < 0) continue; // 对不上就不画，避免错位还原
       cpByOrdinal.set(hit, c);
@@ -2052,8 +2053,10 @@ function renderItemRange(items: TimelineItem[], from: number, to: number, cpByOr
       finalizeTurn();
       const cp = cpByOrdinal.get(userOrdinal);
       if (cp) messagesEl.appendChild(renderCheckpointDivider(cp.id, cp.synthetic)); // 第一条前也画：还原到它之前 = 清空对话重来
-      const m = appendUser(it.text, it.files || [], it.images || [], it.sls);
+      const m = appendUser(it.text, it.files || [], it.images || []);
       if (cp) m.dataset.checkpointId = cp.id; // link message -> checkpoint (for edit)
+    } else if (it.type === "turn_duration") {
+      finalizeTurn(it.durationMs);
     } else if (it.type === "image") {
       const body = ensureAssistant();
       const grid = el("div", "msg-images");
@@ -2390,7 +2393,6 @@ interface QueueItem {
   files: string[];
   labels: string[];
   imageUris: string[];
-  sls: boolean;
 }
 const taskQueue: QueueItem[] = [];
 const taskQueueEl = $("task-queue");
@@ -2406,7 +2408,6 @@ function readComposer(): QueueItem | null {
     files: attachedFiles.map((f) => f.path),
     labels: [...pendingContexts.map((c) => c.label), ...attachedFiles.map((f) => baseName(f.path))],
     imageUris: pendingImages.map((p) => p.uri),
-    sls: slsOn,
   };
 }
 
@@ -2489,9 +2490,6 @@ function clearComposer() {
   // It re-arms only when the active file changes (onActiveFile) or the user
   // re-adds the file manually (addFile).
   onActiveFile(autoPath);
-  // SLS 开关和图片/文件一样是「本条消息的附加项」，发完就复位——否则它会一直
-  // 开着，后面每条消息都被悄悄塞进日志工具说明（用户以为只带了那一条）。
-  setSlsOn(false);
   refreshComposerHint();
 }
 
@@ -2593,14 +2591,13 @@ function handleSlashCommand(payload: QueueItem): boolean {
       taskQueue.length = 0;
       renderQueue();
       appendNotice(arg ? "已清空上下文，用全新上下文回答这条消息。" : "已清空上下文，之后的对话不会带上之前的历史。", "info");
-      if (arg) appendUser(arg, payload.labels, payload.imageUris, payload.sls);
+      if (arg) appendUser(arg, payload.labels, payload.imageUris);
       send({
         type: "newContext",
         text: arg || undefined,
         context: arg ? payload.context : undefined,
         images: arg ? payload.images : undefined,
         files: arg ? payload.files : undefined,
-        sls: arg ? payload.sls : undefined,
       });
       if (arg) {
         // 与 performSend 保持一致的忙碌态，否则界面不显示停止按钮/思考动画。
@@ -2646,7 +2643,7 @@ function performSend(p: QueueItem) {
   // be in flight; clearing the gate now would append them to this new bubble.
   // Only `setBusy(true)` — which the host always emits before the new turn's
   // first stream event — reopens rendering.
-  appendUser(p.text, p.labels, p.imageUris, p.sls);
+  appendUser(p.text, p.labels, p.imageUris);
   finalizeTurn();
   turnTokens = 0; // reset token counters for the new turn
   turnEst = 0;
@@ -2664,7 +2661,6 @@ function performSend(p: QueueItem) {
     context: p.context,
     images: p.images.length ? p.images : undefined,
     files: p.files.length ? p.files : undefined,
-    sls: p.sls || undefined,
   });
 }
 
@@ -3420,6 +3416,7 @@ document.addEventListener("keydown", (e) => {
   if (e.key === "Escape") closePickers();
 });
 $("btn-attach-file").onclick = () => send({ type: "pickFiles" });
+folderSyncBtn?.addEventListener("click", () => send({ type: "syncFolders" }));
 cfHeader.onclick = (e) => {
   const btn = (e.target as HTMLElement).closest("[data-cf]") as HTMLElement | null;
   if (btn) {
@@ -3474,19 +3471,13 @@ messagesEl.addEventListener("click", (e) => {
 // ---------------------------------------------------------------------------
 // Helpers
 // ---------------------------------------------------------------------------
-function appendUser(text: string, contextLabels: string[] = [], images: string[] = [], sls = false) {
+function appendUser(text: string, contextLabels: string[] = [], images: string[] = []) {
   messagesEl.querySelector(".empty-state")?.remove();
   const msg = el("div", "msg user");
   msg.dataset.rawText = text;
   const body = el("div", "msg-body");
-  if (contextLabels.length || sls) {
+  if (contextLabels.length) {
     const ctx = el("div", "user-context");
-    if (sls) {
-      const chip = el("span", "ctx-chip sls-chip");
-      chip.innerHTML =
-        '<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.3" stroke-linecap="round" stroke-linejoin="round"><ellipse cx="8" cy="4" rx="5" ry="2"/><path d="M3 4v8c0 1.1 2.24 2 5 2s5-.9 5-2V4"/><path d="M3 8c0 1.1 2.24 2 5 2s5-.9 5-2"/></svg><span>SLS 日志</span>';
-      ctx.appendChild(chip);
-    }
     for (const l of contextLabels) ctx.appendChild(el("span", "ctx-chip", l));
     body.appendChild(ctx);
   }
@@ -3496,7 +3487,7 @@ function appendUser(text: string, contextLabels: string[] = [], images: string[]
     body.appendChild(grid);
   }
   if (text.trim()) {
-    // A long prompt (e.g. a pasted SLS log) dominates the transcript — fold it
+    // A long prompt (e.g. a pasted log) dominates the transcript — fold it
     // to ~4 lines with a fade + "展开全部 N 行", same mechanic as a long Bash
     // command. Wrapper (not the .md itself) carries the collapse so the text
     // element's display mode never changes — a -webkit-line-clamp switch to
@@ -3547,8 +3538,21 @@ function precedingUserMsg(aEl: HTMLElement): HTMLElement | null {
   return null;
 }
 
-/** The icon-button row shown at the bottom of an assistant reply. */
-function buildReplyActions(aEl: HTMLElement): HTMLElement {
+function formatTurnDuration(durationMs: number): string {
+  const totalSeconds = Math.floor(durationMs / 1000);
+  if (totalSeconds === 0) return "不到 1 秒";
+  const hours = Math.floor(totalSeconds / 3600);
+  const minutes = Math.floor(totalSeconds / 60) % 60;
+  const seconds = totalSeconds % 60;
+  const parts: string[] = [];
+  if (hours) parts.push(`${hours} 小时`);
+  if (minutes) parts.push(`${minutes} 分钟`);
+  if (seconds) parts.push(`${seconds} 秒`);
+  return parts.join(" ");
+}
+
+/** The action row shown at the bottom of an assistant reply. */
+function buildReplyActions(aEl: HTMLElement, durationMs?: number): HTMLElement {
   const acts = el("div", "msg-actions");
   const mk = (icon: string, title: string, fn: (b: HTMLButtonElement) => void) => {
     const b = el("button", "msg-act") as HTMLButtonElement;
@@ -3573,6 +3577,9 @@ function buildReplyActions(aEl: HTMLElement): HTMLElement {
   // 赞/踩 were pure decoration — nothing on either side of the wire consumed
   // the rating, so they were two buttons that did nothing.
   acts.append(regen, copy);
+  if (durationMs !== undefined && Number.isFinite(durationMs) && durationMs >= 0) {
+    acts.appendChild(el("span", "msg-duration", `用时 ${formatTurnDuration(durationMs)}`));
+  }
   return acts;
 }
 

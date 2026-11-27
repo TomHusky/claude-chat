@@ -64,7 +64,7 @@ code --install-extension release/claude-chat.vsix --force
 ### 扩展能力
 
 - **QQ 机器人**：接入 QQ 开放平台，手机上发消息即可远程操控 Claude。白名单授权 + 配对模式；支持 `/help` `/status` `/usage` `/model` `/effort` `/compact` `/clear` `/stop`。多窗口自动选主，全局只保持一个机器人连接
-- **SLS 日志查询**：接入阿里云 SLS，让 Claude 直接查生产日志辅助排查；支持**多账号**（独立配置面板，卡片式管理），按应用 / 项目自动路由；查询结果省 token（单字段截断保头保尾，`--full` 逃生口）
+- **远端 Claude CLI** 可通过侧栏顶部的设置齿轮填写 Herdr 已连接的机器。更改后重新加载窗口，继续在原聊天面板使用。
 - **任务推送**：长任务跑完向 webhook（飞书 / 企微 / 钉钉群机器人）推通知，耗时超过阈值即推；Claude 停下来等你输入（工具授权 / 选项提问）且你离开超过同一阈值时，也推一条「等你输入」提醒（后台会话同样生效）。标题栏铃铛或命令 `Claude: 任务推送配置` 打开配置页，可发测试消息
 - **插件更新**：每 3 小时自动检测新版本，侧边栏亮起「发现新版本 · 点击更新」横幅，一键下载安装；也可命令面板 `Claude: 检查更新`
 
@@ -102,7 +102,7 @@ code --install-extension release/claude-chat.vsix --force
 
 ### 命令面板
 
-`Claude: 打开新会话` · `Claude: 在编辑器右侧打开` · `Claude: 检查更新` · `Claude: SLS 日志配置` · `Claude: QQ 机器人配置` · `Claude: 任务推送配置` · `Claude: 打开日志文件夹` · `Claude: 重新打开刚关闭的会话`
+`Claude: 打开新会话` · `Claude: 在编辑器右侧打开` · `Claude: 检查更新` · `Claude: 远端 Claude 设置` · `Claude: QQ 机器人配置` · `Claude: 任务推送配置` · `Claude: 打开日志文件夹` · `Claude: 重新打开刚关闭的会话`
 
 ## 配置项
 
@@ -125,7 +125,6 @@ code --install-extension release/claude-chat.vsix --force
 | `claudeChat.qqBotPermissionMode` | QQ 机器人专用会话的权限模式 | `acceptEdits` |
 | `claudeChat.notifyWebhook` | 任务推送的 webhook（完成 + 等待输入提醒），留空关闭 | `""` |
 | `claudeChat.notifyMinDurationSec` | 任务时长达到该秒数才推完成通知；等待输入提醒同用此阈值 | `60` |
-| `claudeChat.pythonPath` | SLS 查询引擎初始化用的 python3 路径 | `""` |
 
 ## 工作原理
 
@@ -170,7 +169,7 @@ src/
     process.ts            ClaudeProcess：官方 Agent SDK 对接（进程、事件翻译、权限）
     session.ts            SessionStore：读写 CLI 的 .jsonl 会话记录
   panel/
-    chatViewProvider.ts   核心：进程池 / 会话 / 预热 / 看门狗 / 侧边栏 / QQ / SLS / 推送
+    chatViewProvider.ts   核心：进程池 / 会话 / 预热 / 看门狗 / 侧边栏 / QQ / 推送
   qq/
     bot.ts                QQ 开放平台机器人（WebSocket，零依赖）
   webview/

@@ -1,7 +1,7 @@
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
-import { CTX_OPEN, CTX_CLOSE, SLS_CTX_OPEN, SLS_CTX_CLOSE, SessionSummary, TimelineItem } from "../shared";
+import { CTX_OPEN, CTX_CLOSE, SessionSummary, TimelineItem } from "../shared";
 
 /**
  * Reads Claude Code's own on-disk session transcripts so we can list past
@@ -12,7 +12,7 @@ import { CTX_OPEN, CTX_CLOSE, SLS_CTX_OPEN, SLS_CTX_CLOSE, SessionSummary, Timel
  *   - encoded-cwd = absolute cwd with every non-alphanumeric char -> '-'
  */
 export class SessionStore {
-  constructor(private readonly cwd: string) {}
+  constructor(private readonly cwd: string, private readonly mirrorDir?: string) {}
 
   /** Persist a user-set title by appending a `custom-title` entry to the
    *  transcript — the exact same mechanism the official Claude UI uses, so
@@ -37,6 +37,7 @@ export class SessionStore {
 
   /** Candidate project dirs (handles macOS /tmp -> /private/tmp symlinks). */
   private projectDirs(): string[] {
+    if (this.mirrorDir) return [this.mirrorDir];
     const enc = (p: string) => p.replace(/[^a-zA-Z0-9]/g, "-");
     const dirs = new Set<string>();
     dirs.add(path.join(this.configDir(), "projects", enc(this.cwd)));
@@ -144,6 +145,14 @@ export class SessionStore {
     const abandoned = this.abandonedSet(all);
     const items: TimelineItem[] = [];
     const toolIndex = new Map<string, number>(); // tool_use_id -> items index
+    let turnStartedAt: number | undefined;
+    let turnDuration: { durationMs: number; estimated: boolean } | undefined;
+    const emitTurnDuration = () => {
+      if (!turnDuration) return;
+      items.push({ type: "turn_duration", durationMs: turnDuration.durationMs });
+      turnDuration = undefined;
+      turnStartedAt = undefined;
+    };
     let prevTs = 0; // previous record's timestamp — estimates thinking duration
     for (const o of all) {
       if (typeof o.uuid === "string" && abandoned.has(o.uuid)) continue;
@@ -171,27 +180,34 @@ export class SessionStore {
           }
         }
         if (this.isRealUserText(o) || images.length) {
-          const { text, files, sls } = splitAttachedContext(this.userText(o));
+          const { text, files } = splitAttachedContext(this.userText(o));
           // Skip pure IDE-context injections (no real text, no images).
           if (text || images.length) {
+            emitTurnDuration();
+            turnStartedAt = ts;
             items.push({
               type: "user",
               text,
               files: files.length ? files : undefined,
               images: images.length ? images : undefined,
-              sls: sls || undefined,
             });
           }
         }
       } else if (o.type === "user" && typeof o.message?.content === "string") {
         if (this.isRealUserText(o)) {
-          const { text, files, sls } = splitAttachedContext(o.message.content);
-          if (text) items.push({ type: "user", text, files: files.length ? files : undefined, sls: sls || undefined });
+          const { text, files } = splitAttachedContext(o.message.content);
+          if (text) {
+            emitTurnDuration();
+            turnStartedAt = ts;
+            items.push({ type: "user", text, files: files.length ? files : undefined });
+          }
         }
       } else if (o.type === "assistant" && Array.isArray(o.message?.content)) {
+        let hasReply = false;
         for (const b of o.message.content) {
           if (b?.type === "text" && b.text?.trim()) {
             items.push({ type: "assistant_text", text: b.text });
+            hasReply = true;
           } else if (b?.type === "thinking") {
             // The CLI persists thinking blocks with EMPTY text (signature only)
             // — the block's presence is the signal, so no text filter here or
@@ -206,10 +222,30 @@ export class SessionStore {
             items.push({ type: "tool", toolId: b.id, name: b.name, input: b.input });
           } else if (b?.type === "image") {
             const uri = imageDataUri(b);
-            if (uri) items.push({ type: "image", src: uri });
+            if (uri) {
+              items.push({ type: "image", src: uri });
+              hasReply = true;
+            }
           }
         }
+        // Headless CLI transcripts may omit turn_duration. Use the last
+        // completed reply's timestamp, without counting idle time between turns.
+        const stop = o.message.stop_reason;
+        if (
+          hasReply && turnStartedAt !== undefined && (!turnDuration || turnDuration.estimated) &&
+          (stop === "end_turn" || stop === "stop_sequence" || stop === "max_tokens")
+        ) {
+          const durationMs = ts - turnStartedAt;
+          if (Number.isFinite(durationMs) && durationMs >= 0) {
+            turnDuration = { durationMs, estimated: true };
+          }
+        }
+      } else if (o.type === "system" && o.subtype === "turn_duration") {
+        if (turnStartedAt !== undefined && Number.isFinite(o.durationMs) && o.durationMs >= 0) {
+          turnDuration = { durationMs: o.durationMs, estimated: false };
+        }
       } else if (o.type === "system" && (o as any).subtype === "compact_boundary") {
+        emitTurnDuration();
         // Mark where a /compact summarized the conversation (a divider in the UI).
         const cm = (o as any).compactMetadata ?? (o as any).compact_metadata ?? {};
         items.push({
@@ -220,6 +256,7 @@ export class SessionStore {
       }
       if (!isNaN(ts)) prevTs = ts;
     }
+    emitTurnDuration();
     return items;
   }
 
@@ -691,19 +728,8 @@ export class SessionStore {
  * (new messages) — for older messages we fall back to the leading phrase. Only
  * file/dir names are surfaced (as chips); the embedded contents are dropped.
  */
-function splitAttachedContext(raw: string): { text: string; files: string[]; sls: boolean } {
-  if (!raw) return { text: "", files: [], sls: false };
-  // Strip the SLS log-tool snippet (injected by the composer toggle) — surface it
-  // only as a flag/chip, never render its body.
-  let sls = false;
-  {
-    const o = raw.indexOf(SLS_CTX_OPEN);
-    const c = raw.indexOf(SLS_CTX_CLOSE);
-    if (o !== -1 && c !== -1 && c > o) {
-      sls = true;
-      raw = (raw.slice(0, o) + raw.slice(c + SLS_CTX_CLOSE.length)).trim();
-    }
-  }
+function splitAttachedContext(raw: string): { text: string; files: string[] } {
+  if (!raw) return { text: "", files: [] };
   const files: string[] = [];
   const seen = new Set<string>();
   const addFile = (p: string) => {
@@ -723,8 +749,9 @@ function splitAttachedContext(raw: string): { text: string; files: string[]; sls
   });
   raw = raw.replace(/<ide_[a-z_]+>[\s\S]*?<\/ide_[a-z_]+>/g, ""); // ide_selection, ide_diagnostics, …
   raw = raw.replace(/<system-reminder>[\s\S]*?<\/system-reminder>/g, "");
-  raw = raw.trim();
-  if (!raw) return { text: "", files, sls };
+  // Preserve the visible prompt in sessions created before the log tool was removed.
+  raw = raw.replace(/<sls-log-context>[\s\S]*?<\/sls-log-context>/g, "").trim();
+  if (!raw) return { text: "", files };
 
   let block = "";
   let text = raw;
@@ -739,14 +766,14 @@ function splitAttachedContext(raw: string): { text: string; files: string[]; sls
     block = raw;
     text = "";
   } else {
-    return { text: raw, files, sls };
+    return { text: raw, files };
   }
   const re = /^(?:文件|目录) (.+?)(?:\/ 包含:|：|:|（|\(|$)/gm;
   let m: RegExpExecArray | null;
   while ((m = re.exec(block))) {
     if (m[1].trim()) addFile(m[1]);
   }
-  return { text, files, sls };
+  return { text, files };
 }
 
 /** Build a data: URI from an Anthropic image content block (base64 source). */

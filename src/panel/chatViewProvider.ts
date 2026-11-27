@@ -7,8 +7,10 @@ import { spawn } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { ClaudeProcess, PermissionRequest } from "../claude/process";
 import { SessionStore } from "../claude/session";
-import { CheckpointManager, shortLabel } from "../checkpoints";
-import { ChangedFile, CheckpointSummary, contextWindowFor, CTX_OPEN, CTX_CLOSE, SLS_CTX_OPEN, SLS_CTX_CLOSE, FromWebview, ICONS, QQConfig, SessionSummary, SlsConfig, ToWebview } from "../shared";
+import { RemoteWorkspace } from "../claude/remoteWorkspace";
+import { resolveHerdrCore } from "../claude/herdr";
+import { CheckpointManager, MAX_SNAPSHOT_BYTES, shortLabel } from "../checkpoints";
+import { ChangedFile, CheckpointSummary, contextWindowFor, CTX_OPEN, CTX_CLOSE, FromWebview, ICONS, QQConfig, SessionSummary, ToWebview } from "../shared";
 import { QQBot, QQIncoming, QQState, splitForQQ } from "../qq/bot";
 
 const FILE_TOOLS = new Set(["Write", "Edit", "MultiEdit", "NotebookEdit"]);
@@ -41,7 +43,7 @@ const MODE_NAMES: Record<string, string> = {
  *  也回滚不了。覆盖：> >> 重定向、tee、sed -i、cp/mv 目标、rm/touch/truncate；
  *  相对路径按工作区解析。含 $ * ? ` {} 的令牌（变量/通配/子命令）静态解析不了，
  *  跳过；目录跳过（快照只对文件有意义）。启发式，复杂脚本会漏，漏了只是不进列表。 */
-function bashWritePaths(cmd: string, cwd: string): string[] {
+function bashWritePaths(cmd: string, cwd: string, remote = false): string[] {
   const toks: string[] = [];
   let cur = "";
   let q: string | null = null;
@@ -73,8 +75,10 @@ function bashWritePaths(cmd: string, cwd: string): string[] {
   const bad = (t: string) => !t || t.startsWith("-") || /[$*?`{}]/.test(t) || t.includes("<<") || t === "/dev/null";
   const add = (t: string) => {
     if (bad(t)) return;
-    const p = path.isAbsolute(t) ? t : path.resolve(cwd, t);
-    try { if (fs.statSync(p).isDirectory()) return; } catch { /* 不存在：本轮新建，照常快照为 null */ }
+    const p = (remote ? path.posix : path).resolve(cwd, t);
+    if (!remote) {
+      try { if (fs.statSync(p).isDirectory()) return; } catch { /* 不存在：本轮新建，照常快照为 null */ }
+    }
     out.add(p);
   };
   const segs: string[][] = [[]];
@@ -109,8 +113,25 @@ function bashWritePaths(cmd: string, cwd: string): string[] {
 }
 /** URI scheme that serves the pre-edit baseline content for the native diff editor. */
 const ORIG_SCHEME = "claude-orig";
+const REMOTE_FILE_SCHEME = "claude-remote";
 /** workspaceState key: id of the last active session (restored on open). */
 const LAST_SESSION_KEY = "claudeChat.lastSession";
+const FOLDER_SYNC_TASK = "同步两台 Mac";
+const FOLDER_SYNC_SOURCE = "ClaudeCopilot";
+
+// Keep the lock across exec so another VS Code window cannot run the same sync.
+const SYNC_WITH_LOCK = `
+import fcntl, os, sys
+command, lock_path = sys.argv[1:]
+fd = os.open(lock_path, os.O_CREAT | os.O_RDWR, 0o600)
+try:
+    fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+except BlockingIOError:
+    print('另一个 VS Code 窗口正在同步两台 Mac。')
+    sys.exit(75)
+os.set_inheritable(fd, True)
+os.execv(command, [command])
+`;
 
 /** Everything that belongs to one chat tab: its own panel, process, transcript
  *  position, checkpoints. Each session lives in its OWN editor tab and its OWN
@@ -122,11 +143,11 @@ interface SessionCtx {
   proc?: ClaudeProcess;
   starting?: Promise<ClaudeProcess | undefined>;
   checkpoints: CheckpointManager;
+  changedFilesGeneration?: number;
   /** Selection added while the webview was still loading — replayed as a
    *  visible chip on ready. NEVER silently attached at send time: what the
    *  composer shows must be exactly what gets sent. */
   pendingContext?: { label: string; text: string };
-  pendingPrefill?: string; // prompt to prefill the composer with, once the webview is ready
   pendingPerm?: ToWebview; // permission raised while this tab was hidden/closed
   blank: boolean; // a fresh "new chat" tab with no session yet
   ready: boolean; // its webview finished loading
@@ -231,20 +252,26 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
   private view?: vscode.WebviewView;
   /** One context per open chat tab. */
   private readonly sessions = new Set<SessionCtx>();
+  private readonly sessionRenames = new Map<string, Promise<void>>();
   /** The chat tab the user most recently focused (target for global commands). */
   private activeCtx?: SessionCtx;
   private store: SessionStore;
-  private slsWatching = false; // guards the ~/sls-tools/config.json file watcher (set up once)
+  private readonly localStore: SessionStore;
+  private readonly remote?: RemoteWorkspace;
+  private readonly lastSessionKey: string;
   private lastActiveFilePath?: string; // path last posted as the active-file auto-chip (to detect its close)
   private updateAvailable?: string; // remote version when an update was detected (drives the red dot)
   private installedPending?: string; // version installed this session, awaiting a window reload to take effect
   private lastUsageAt = 0; // throttle for subscription-usage queries
   private usageFails = 0; // 连续解析失败次数（API-key 账号会一直失败，不能无限重试）
   private usageInFlight = false;
-  private lastUsage?: ToWebview; // most recent usage result, replayed to new tabs
+  private lastUsage?: UsageUpdate; // most recent usage result, replayed to new tabs
+  private readonly weeklyUsageFile?: string;
   private layoutFixing = false; // guards re-entrancy while sliding a file group left
   private readonly origChanged = new vscode.EventEmitter<vscode.Uri>();
   private terminal?: vscode.Terminal;
+  private readonly canSyncFolders = process.platform === "darwin" && !vscode.env.remoteName;
+  private folderSyncRunning = false;
   // -- Prompt-cache prewarmer (big sessions) --
   // 预热记录必须跨窗口/跨 reload 持久化：放内存里的话，窗口每 reload 一次就重新
   // 预热一次，两个窗口还各预热各的——实测一个 16.7MB 的会话 75 分钟内被预热了
@@ -263,7 +290,6 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
   /** QQ 配置的独立 webview 面板——与侧边栏零耦合，坏也只坏它自己。 */
   private qqPanel?: vscode.WebviewPanel;
   private notifyPanel?: vscode.WebviewPanel;
-  private slsPanel?: vscode.WebviewPanel;
   /** 当前正在处理的 QQ 消息（收集回复用）。机器人一次只处理一条，避免串台。 */
   private qqTurn?: { target: QQIncoming; text: string; done: boolean; blockStart?: number };
   private readonly qqQueue: QQIncoming[] = [];
@@ -285,15 +311,20 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
     private readonly context: vscode.ExtensionContext,
     private readonly output: vscode.OutputChannel,
   ) {
-    this.store = new SessionStore(this.cwd());
-
-    // 引擎脚本随插件一起演进，但运行时用的是 ~/sls-tools 里的副本，而副本
-    // 原本只在「保存/测试配置」时刷新——升级插件后老脚本会一直跑下去。
-    // 已经初始化过 SLS 的机器（目录存在）在激活时同步一次最新脚本。
-    try {
-      if (fs.existsSync(path.join(this.slsDir(), "config.json"))) this.provisionSlsFiles();
-    } catch {
-      /* 同步失败不阻塞激活，下次保存配置时仍会重试 */
+    const config = this.config();
+    const machine = config.get("remoteClaudeMachine", "").trim();
+    this.localStore = new SessionStore(this.cwd());
+    if (machine) {
+      this.remote = new RemoteWorkspace(
+        resolveHerdrCore(config.get("herdrCorePath", "").trim()), machine,
+        config.get("remoteClaudeCwd", "").trim(), config.get("remoteClaudePath", "claude").trim() || "claude",
+      );
+    }
+    this.store = this.remote ? new SessionStore(this.remote.cwd, this.remote.mirrorDir) : this.localStore;
+    this.lastSessionKey = this.remote ? `${LAST_SESSION_KEY}.${this.remote.storageKey}` : LAST_SESSION_KEY;
+    if (this.remote) {
+      this.weeklyUsageFile = path.join(this.storageDir(), "weekly-usage.json");
+      this.lastUsage = this.loadWeeklyUsage(this.weeklyUsageFile);
     }
 
     // Serve baseline (pre-edit) content so the native diff editor can show
@@ -314,8 +345,23 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
         },
       }),
       origChanged,
+      vscode.workspace.registerTextDocumentContentProvider(REMOTE_FILE_SCHEME, {
+        onDidChange: origChanged.event,
+        provideTextDocumentContent: async (uri) => {
+          const values = await this.remote?.snapshot([uri.path], 2 * MAX_SNAPSHOT_BYTES);
+          const value = values?.[uri.path];
+          if (!value || !("text" in value) || value.text === null) throw new Error(`无法读取远端文本文件：${uri.path}`);
+          return value.text;
+        },
+      }),
       vscode.window.onDidCloseTerminal((t) => {
         if (t === this.terminal) this.terminal = undefined;
+      }),
+      vscode.tasks.onDidEndTaskProcess(({ execution, exitCode }) => {
+        if (this.isFolderSyncTask(execution.task)) this.reportFolderSync(exitCode);
+      }),
+      vscode.tasks.onDidEndTask(({ execution }) => {
+        if (this.isFolderSyncTask(execution.task)) this.setFolderSyncRunning(false);
       }),
       vscode.window.onDidChangeActiveTextEditor((ed) => {
         this.postActiveFile();
@@ -361,7 +407,7 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
     // session-env / tasks，实测能攒到几十个）。延后执行，不拖慢激活。
     setTimeout(() => {
       try {
-        const n = this.store.sweepOrphanSidecars();
+        const n = this.localStore.sweepOrphanSidecars();
         if (n) this.output.appendLine(`[${new Date().toISOString()}] [cleanup] 清理了 ${n} 个已删会话的残留数据`);
       } catch (err) {
         this.output.appendLine(`[cleanup] 清理残留失败: ${String(err)}`);
@@ -588,16 +634,10 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
     this.postUpdateDot(); // restore the badge if an update was already detected
     view.onDidChangeVisibility(() => {
       if (view.visible) {
-        this.post2(view.webview, {
-          kind: "sessions",
-          list: this.withPinned(this.store.list()),
-          activeId: this.activeCtx?.sessionId,
-          runningIds: this.runningIds(),
-        });
+        this.refreshSessions();
         this.postUpdateDot();
       }
     });
-    this.watchSlsConfig();
     // QQ 机器人是纯宿主侧功能（界面在独立面板，与侧边栏零耦合）。上次开着就自动
     // 续上；任何失败只记日志，绝不影响侧边栏/聊天主链路。
     try {
@@ -607,28 +647,6 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
     } catch (e) {
       this.output.appendLine(`[qq] 初始化异常(已隔离): ${String(e)}`);
     }
-  }
-
-  /** 监听 ~/sls-tools/config.json：外部（Claude 自己写、或手动改）改动后，侧边栏表单自动刷新。 */
-  private watchSlsConfig(): void {
-    if (this.slsWatching) return;
-    this.slsWatching = true;
-    const file = path.join(this.slsDir(), "config.json");
-    fs.watchFile(file, { interval: 2000 }, () => {
-      // 外部改动（Claude 自己写映射、或手动改）→ 刷新已打开的配置面板 + 组合器开关。
-      this.slsPanel?.webview.postMessage({
-        kind: "sls_config",
-        accounts: this.readSlsAccounts(),
-        enginePresent: this.slsEngineReady(),
-      } satisfies ToWebview);
-      this.activeCtx && this.post(this.activeCtx, { kind: "config", permissionMode: "", model: "", effort: "", slsConfigured: this.slsConfigured() } as ToWebview);
-    });
-    this.context.subscriptions.push({ dispose: () => fs.unwatchFile(file) });
-  }
-
-  /** Post to a specific webview (used to keep the sidebar's session list in sync). */
-  private post2(target: vscode.Webview | undefined, e: ToWebview): void {
-    target?.postMessage(e);
   }
 
   /** Reflect the "update available" state: a banner atop the sidebar list AND a
@@ -645,6 +663,16 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
   /** Broadcast the session list to the sidebar manager,
    *  and set each panel's tab title to its own session's title. */
   private refreshSessions(): void {
+    if (this.remote) {
+      void this.remote.sync().then(() => this.publishSessions(), (err) => {
+        this.output.appendLine(`[remote sessions] ${String(err)}`);
+      });
+      return;
+    }
+    this.publishSessions();
+  }
+
+  private publishSessions(): void {
     const list = this.store.list();
     try {
       this.view?.webview.postMessage({
@@ -836,6 +864,7 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
    *  its OWN conversation — and duplicates (two tabs on one session would mean
    *  two --resume processes appending to one transcript) become blank tabs. */
   async revivePanel(panel: vscode.WebviewPanel, sessionId?: string): Promise<void> {
+    await this.remote?.sync().catch((err) => this.output.appendLine(`[remote sessions] ${String(err)}`));
     let sid = sessionId && this.store.findFile(sessionId) ? sessionId : undefined;
     if (sid) {
       for (const other of this.sessions) {
@@ -922,333 +951,14 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
 
   /** Open the chat panel (compat command). Opens the last session, or a new one. */
   async openInEditor(): Promise<void> {
-    const last = this.context.workspaceState.get<string>(LAST_SESSION_KEY);
+    await this.remote?.sync().catch((err) => this.output.appendLine(`[remote sessions] ${String(err)}`));
+    const last = this.context.workspaceState.get<string>(this.lastSessionKey);
     await this.openSession(last && this.store.findFile(last) ? last : undefined);
   }
 
   async showSessions(): Promise<void> {
     this.refreshSessions();
     this.reveal();
-  }
-
-  // -- SLS 日志配置 --------------------------------------------------------
-
-  /** `~/sls-tools` —— 查询引擎与 config.json 的落盘位置（`sls` CLI 也读这里）。 */
-  private slsDir(): string {
-    return path.join(os.homedir(), "sls-tools");
-  }
-
-  /** venv 里的 python 是否已就绪（引擎能否真正发起查询）。 */
-  private slsEngineReady(): boolean {
-    return fs.existsSync(path.join(this.slsDir(), "venv", "bin", "python"));
-  }
-
-  /** 把 j.projects 归一化成「环境名 -> project 字符串」的映射，只保留字符串值。 */
-  private normalizeProjects(raw: unknown): Record<string, string> {
-    const out: Record<string, string> = {};
-    if (raw && typeof raw === "object") {
-      for (const [env, v] of Object.entries(raw as Record<string, unknown>)) {
-        if (typeof v === "string" && env.trim()) out[env.trim()] = v;
-      }
-    }
-    return out;
-  }
-
-  /** 空账号模板（种子 dev/pro 两个空环境）。 */
-  private emptySlsAccount(name = ""): SlsConfig {
-    return { name, endpoint: "", accessKeyId: "", accessKeySecret: "", projects: { dev: "", pro: "" }, logs: {} };
-  }
-
-  /** 读取全部账号。新格式 { accounts:[...] }；旧的平铺单账号自动包成一个「默认」账号；
-   *  文件不存在时给一个空账号。 */
-  private readSlsAccounts(): SlsConfig[] {
-    const one = (j: Record<string, unknown>, name: string): SlsConfig => {
-      const projects = this.normalizeProjects(j.projects);
-      return {
-        name: (j.name as string) || name,
-        endpoint: (j.endpoint as string) || "",
-        accessKeyId: (j.accessKeyId as string) || "",
-        accessKeySecret: (j.accessKeySecret as string) || "",
-        projects: Object.keys(projects).length ? projects : { dev: "", pro: "" },
-        logs: (j.logs as SlsConfig["logs"]) || {},
-      };
-    };
-    try {
-      const raw = fs.readFileSync(path.join(this.slsDir(), "config.json"), "utf8");
-      const j = JSON.parse(raw) as Record<string, unknown>;
-      if (Array.isArray(j.accounts) && j.accounts.length) {
-        return (j.accounts as Record<string, unknown>[]).map((a, i) => one(a, `账号${i + 1}`));
-      }
-      // 旧平铺格式：整个对象就是单账号
-      if (j.endpoint || j.logs) return [one(j, "默认")];
-    } catch {
-      /* 落到空账号 */
-    }
-    return [this.emptySlsAccount("默认")];
-  }
-
-  /** 写回全部账号为 { accounts:[...] }，权限 600。环境名/Project 去空白。 */
-  private writeSlsAccounts(accounts: SlsConfig[]): void {
-    const clean = (accounts.length ? accounts : [this.emptySlsAccount("默认")]).map((a, i) => {
-      const projects: Record<string, string> = {};
-      for (const [env, proj] of Object.entries(a.projects || {})) {
-        const name = (env || "").trim();
-        if (name) projects[name] = (proj || "").trim();
-      }
-      return {
-        name: (a.name || "").trim() || `账号${i + 1}`,
-        endpoint: (a.endpoint || "").trim(),
-        accessKeyId: (a.accessKeyId || "").trim(),
-        accessKeySecret: (a.accessKeySecret || "").trim(),
-        projects,
-        logs: a.logs || {},
-      };
-    });
-    const dir = this.slsDir();
-    fs.mkdirSync(dir, { recursive: true });
-    const file = path.join(dir, "config.json");
-    fs.writeFileSync(file, JSON.stringify({ accounts: clean }, null, 2) + "\n", { mode: 0o600 });
-    fs.chmodSync(file, 0o600);
-  }
-
-  /** 把扩展自带的引擎脚本铺到 ~/sls-tools（同事首次用也能一键就绪）。 */
-  private provisionSlsFiles(): void {
-    const dir = this.slsDir();
-    fs.mkdirSync(dir, { recursive: true });
-    const srcDir = path.join(this.context.extensionUri.fsPath, "sls-engine");
-    for (const name of ["query.py", "sls", "requirements.txt"]) {
-      const src = path.join(srcDir, name);
-      if (fs.existsSync(src)) fs.copyFileSync(src, path.join(dir, name));
-    }
-    try {
-      fs.chmodSync(path.join(dir, "sls"), 0o755);
-    } catch {
-      /* ignore */
-    }
-  }
-
-  /** 跑一条命令，收集 stdout/stderr（不抛异常，返回退出码）。 */
-  private runCmd(cmd: string, args: string[], cwd: string, timeoutMs = 120_000): Promise<{ code: number; out: string; err: string }> {
-    return new Promise((resolve) => {
-      const p = spawn(cmd, args, { cwd });
-      let out = "";
-      let err = "";
-      const timer = setTimeout(() => p.kill(), timeoutMs);
-      p.stdout.on("data", (d) => (out += d.toString()));
-      p.stderr.on("data", (d) => (err += d.toString()));
-      p.on("error", (e) => {
-        clearTimeout(timer);
-        resolve({ code: -1, out, err: err || String(e) });
-      });
-      p.on("close", (code) => {
-        clearTimeout(timer);
-        resolve({ code: code ?? -1, out, err });
-      });
-    });
-  }
-
-  /** 确保 venv + SDK 就绪；缺失则创建并 pip 安装（较慢，调用方应包在进度里）。 */
-  private async ensureSlsEngine(): Promise<void> {
-    this.provisionSlsFiles();
-    if (this.slsEngineReady()) return;
-    const dir = this.slsDir();
-    const py = this.config().get<string>("pythonPath", "") || "python3";
-    const venv = await this.runCmd(py, ["-m", "venv", "venv"], dir, 120_000);
-    if (venv.code !== 0) throw new Error(`创建 venv 失败（python3 是否可用？）：${venv.err || venv.out}`);
-    const pip = path.join(dir, "venv", "bin", "pip");
-    const install = await this.runCmd(pip, ["install", "-q", "aliyun-log-python-sdk"], dir, 300_000);
-    if (install.code !== 0) throw new Error(`安装 SDK 失败：${install.err || install.out}`);
-  }
-
-  /** 用给定配置(可能未保存)逐个环境列 logstore，验证连通性。
-   *  返回各环境的 logstore 数量说明，以及所有 logstore 名的并集（供 UI 生成映射模板参考）。 */
-  private async slsTestConnection(cfg: SlsConfig): Promise<{ ok: boolean; message: string; stores?: string[] }> {
-    for (const [k, label] of [["endpoint", "Endpoint"], ["accessKeyId", "AccessKey ID"], ["accessKeySecret", "AccessKey Secret"]] as const) {
-      if (!cfg[k]?.trim()) return { ok: false, message: `请先填写 ${label}` };
-    }
-    // pro 优先测（更常用），其余环境按填写顺序；空 Project 的环境跳过。
-    const entries = Object.entries(cfg.projects || {})
-      .map(([env, project]) => ({ env: env.trim(), project: (project || "").trim() }))
-      .filter((e) => e.env && e.project);
-    const envs = entries.sort((a, b) => (a.env === "pro" ? -1 : b.env === "pro" ? 1 : 0));
-    if (!envs.length) return { ok: false, message: "请至少给一个环境填写 SLS Project 名" };
-
-    await this.ensureSlsEngine();
-    const dir = this.slsDir();
-    const py = path.join(dir, "venv", "bin", "python");
-    const tmp = path.join(os.tmpdir(), `sls-test-${randomUUID()}.json`);
-    const projSnapshot: Record<string, string> = {};
-    for (const { env, project } of envs) projSnapshot[env] = project;
-    fs.writeFileSync(tmp, JSON.stringify({
-      endpoint: cfg.endpoint.trim(),
-      accessKeyId: cfg.accessKeyId.trim(),
-      accessKeySecret: cfg.accessKeySecret.trim(),
-      projects: projSnapshot,
-      logs: {},
-    }), { mode: 0o600 });
-    try {
-      const lines: string[] = [];
-      const union = new Set<string>();
-      for (const { env, project } of envs) {
-        const r = await this.runCmd(py, ["query.py", "logstores", "--config", tmp, "--project", project, "--json"], dir, 60_000);
-        if (r.code !== 0) {
-          return { ok: false, message: `${env}（${project}）连接失败：${(r.err || r.out || "").trim()}` };
-        }
-        let stores: string[] = [];
-        try {
-          stores = JSON.parse(r.out.trim());
-        } catch {
-          return { ok: false, message: `${env} 返回无法解析：${r.out.slice(0, 160)}` };
-        }
-        stores.forEach((s) => union.add(s));
-        lines.push(`${env}（${project}）：${stores.length} 个 logstore`);
-      }
-      return { ok: true, message: "连接成功\n" + lines.join("\n"), stores: [...union].sort() };
-    } finally {
-      try {
-        fs.unlinkSync(tmp);
-      } catch {
-        /* ignore */
-      }
-    }
-  }
-
-  /** SLS 是否已配置到可用（有 endpoint 且有至少一个项目映射）——决定输入框是否显示开关。 */
-  private slsConfigured(): boolean {
-    return this.readSlsAccounts().some((c) => !!(c.endpoint && Object.keys(c.logs || {}).length));
-  }
-
-  /** 若 SLS 已配置好，生成一段系统提示，告诉每个会话「有 sls 工具、怎么用、dev=测试环境」。
-   *  没配 logs 就返回 ""，不干扰普通会话。 */
-  private slsSystemPromptSnippet(): string {
-    const sls = "~/sls-tools/sls";
-    // 只保留配好的账号（有 endpoint 且有 logs 映射）。
-    const ready = this.readSlsAccounts().filter((a) => a.endpoint && Object.keys(a.logs || {}).length);
-    if (!ready.length) return "";
-    const hint = (e: string) => (e === "dev" ? "（测试/开发环境）" : e === "pro" ? "（生产/线上环境）" : "");
-    const envLineOf = (a: SlsConfig): string => {
-      const envNames = Object.entries(a.projects || {}).filter(([, p]) => (p || "").trim()).map(([e]) => e.trim());
-      const defEnv = envNames.includes("pro") ? "pro" : (envNames[0] || "pro");
-      return envNames.length
-        ? `环境 --env 可选：${envNames.map((e) => `\`${e}\`${hint(e)}`).join("、")}（默认 \`${defEnv}\`）`
-        : "环境 --env：`dev`=测试、`pro`=生产（默认 pro）";
-    };
-    const head = [
-      "## 阿里云 SLS 后端日志查询",
-      `你可以直接查询后端服务的线上日志：运行本机命令 \`${sls}\`（已配置好凭证，可直接用 Bash 调，\`${sls} apps\` 列出全部项目映射）。`,
-    ];
-    let appsBlock: string[];
-    if (ready.length === 1) {
-      const a = ready[0];
-      appsBlock = [
-        `- ${envLineOf(a)}`,
-        `- 业务项目 --app 可选值：${Object.keys(a.logs || {}).join("、")}。`,
-      ];
-    } else {
-      // 多账号：分别列出各账号的 app；--app 名唯一时 CLI 自动路由到对应账号，
-      // 只有同名 app 撞车才需要 --account。
-      appsBlock = ["- **有多个阿里云账号**，按 `--app` 自动路由到对应账号（app 名唯一时无需 `--account`；撞名才加 `--account <账号名>`）："];
-      for (const a of ready) {
-        appsBlock.push(`  · 账号 \`${a.name || "(未命名)"}\`（${envLineOf(a)}）：${Object.keys(a.logs || {}).join("、")}`);
-      }
-    }
-    return [
-      ...head,
-      ...appsBlock,
-      "- 日志类型 --kind：`error`=异常/报错日志(默认)，`info`=普通日志，`both`=两者都查。",
-      "- 时间 --from：默认最近 1 小时，可用 `30m`/`2h`/`1d` 或绝对时间；条数 `-n`（默认 10）。加 `--json` 得结构化输出。单条日志默认按字段截断到 700 字符（保头保尾），确需完整堆栈时对单条加 `--full -n 1`。",
-      "当用户要求查看/排查某环境某服务的日志、报错、异常、线上问题时，**主动用这个命令去查真实日志**，不要只翻本地代码或说无法获取。查询语句 -q 用 SLS 语法（如 `level: ERROR`、`* and 关键词`）。",
-      "**省 token 纪律**（生产日志量极大）：先小样本（`-n 5`）确认方向再放大；能用关键词/traceId 过滤就别 `-q \"*\"` 全量拉；查不到时按 1h→6h→1d 逐步扩时间窗，**不要**同时对多个 app/env 撒网全量扫；定位到目标后才用 `--full -n 1` 取完整堆栈。",
-    ].join("\n");
-  }
-
-  /** 「让 Claude 生成映射」：打开/复用一个聊天，把扫描工作区+生成映射的 prompt 预填进输入框。 */
-  private async generateSlsMapping(): Promise<void> {
-    if (!this.activeCtx) await this.openSession(undefined);
-    const ctx = this.activeCtx;
-    if (!ctx) {
-      vscode.window.showWarningMessage("请先打开一个聊天会话。");
-      return;
-    }
-    const cfgPath = path.join(this.slsDir(), "config.json");
-    const prompt = [
-      "根据当前工作区的 Spring Boot 项目生成 SLS 日志映射并写入配置，请尽量快、用 Grep 批量搜，别逐个模块慢慢读文件：",
-      "1. **一次 Grep 搜 `spring.application.name`**（基本都在各模块 application.yml/application.yaml），拿到所有服务名。若值是 ${xxx} 占位符，再看 pom.xml/build.gradle 的 artifactId 补全。",
-      "2. **info/异常的真实 logstore 名通常写在 logback 配置里**（logback-spring.xml，及按环境分的 logback-pre.xml / logback-pro.xml 等变体）的阿里云 SLS appender 里。**一次 Grep 搜 `logstore`/`logStore`/`logStoreName`/`project`/`aliyun`**（限定 logback*.xml），拿到每个服务在各环境实际用的 logstore（区分 info/error）与 project——这是权威来源，优先于按命名规律猜。",
-      "3. 各跑一次 `~/sls-tools/sls logstores --env pro` 和 `--env dev` 核对真实存在的 logstore 名（报连接错误就提示我先在侧边栏填好连接信息并保存）。",
-      "4. 把每个服务名匹配到 info / error logstore：以 logback 里读到的为准，用 `sls logstores` 结果核对是否真实存在；两者对不上或某服务没找到 logback 配置的，列出来让我确认，**不要瞎猜**。",
-      `5. 读取 ${cfgPath}，把映射写入其 "logs" 字段（endpoint / accessKeyId / accessKeySecret / projects 原样不动），格式 {"<app>": {"info": "<logstore>", "error": "<logstore>"}}，2 空格缩进整体写回。`,
-      "6. **最后必须单独用一个 ```json 代码块**输出最终的 logs 映射对象（就是要填进文本框的那部分，最外层是 {\"<app>\": {\"info\":..., \"error\":...}}）。严格要求：只输出这一个 JSON 对象、合法可解析、2 空格缩进、不含注释/省略号/多余字段/尾逗号，方便我直接整段复制粘贴。",
-      "7. 代码块之外再简要汇报：映射了哪些、哪些没匹配上需我手动补。",
-    ].join("\n");
-    this.reveal();
-    if (ctx.ready) this.post(ctx, { kind: "prefill", text: prompt });
-    else ctx.pendingPrefill = prompt;
-  }
-
-  /** 标题栏「日志配置」按钮：打开独立的 SLS 多账号配置面板（照「任务完成推送」模式）。 */
-  showSlsConfig(): void {
-    this.watchSlsConfig();
-    if (this.slsPanel) {
-      this.slsPanel.reveal();
-      this.slsPanel.webview.postMessage({ kind: "sls_config", accounts: this.readSlsAccounts(), enginePresent: this.slsEngineReady() } satisfies ToWebview);
-      return;
-    }
-    const panel = vscode.window.createWebviewPanel(
-      "claude-chat.sls",
-      "SLS 日志配置",
-      { viewColumn: vscode.ViewColumn.Active, preserveFocus: false },
-      { enableScripts: true, retainContextWhenHidden: true },
-    );
-    this.slsPanel = panel;
-    panel.webview.html = this.slsHtml();
-    panel.webview.onDidReceiveMessage(async (m: FromWebview) => {
-      try {
-        if (m.type === "webviewError") {
-          this.output.appendLine(`[${new Date().toISOString()}] [webview] SLS 面板脚本错误: ${m.message}`);
-          return;
-        }
-        if (m.type === "slsGenerate") {
-          await this.generateSlsMapping();
-          return;
-        }
-        await this.handleSlsMessage(m, (e) => panel.webview.postMessage(e));
-      } catch (err) {
-        this.output.appendLine(`[sls] 面板消息处理失败(${(m as { type?: string }).type}): ${String(err)}`);
-      }
-    });
-    panel.onDidDispose(() => {
-      if (this.slsPanel === panel) this.slsPanel = undefined;
-    });
-  }
-
-  /** slsLoad / slsSave / slsTest 的共用处理，`reply` 决定回哪个 webview。 */
-  private async handleSlsMessage(m: FromWebview, reply: (e: ToWebview) => void): Promise<boolean> {
-    if (m.type === "slsLoad") {
-      reply({ kind: "sls_config", accounts: this.readSlsAccounts(), enginePresent: this.slsEngineReady() });
-      return true;
-    }
-    if (m.type === "slsTest") {
-      try {
-        const res = await this.slsTestConnection(m.config);
-        reply({ kind: "sls_result", action: "test", ...res });
-      } catch (err) {
-        reply({ kind: "sls_result", action: "test", ok: false, message: String((err as Error)?.message ?? err) });
-      }
-      return true;
-    }
-    if (m.type === "slsSave") {
-      try {
-        this.writeSlsAccounts(m.accounts);
-        await this.ensureSlsEngine();
-        reply({ kind: "sls_result", action: "save", ok: true, message: `已保存 ${m.accounts.length} 个账号到 ${path.join(this.slsDir(), "config.json")}` });
-        this.activeCtx && this.post(this.activeCtx, { kind: "config", permissionMode: "", model: "", effort: "", slsConfigured: this.slsConfigured() } as ToWebview);
-      } catch (err) {
-        reply({ kind: "sls_result", action: "save", ok: false, message: `保存或初始化失败：${String((err as Error)?.message ?? err)}` });
-      }
-      return true;
-    }
-    return false;
   }
 
   async stop(): Promise<void> {
@@ -1329,21 +1039,10 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
           await this.deleteSessions(m.sessionIds);
           break;
         case "renameSession":
-          this.renameSession(m.sessionId, m.title);
+          await this.renameSession(m.sessionId, m.title);
           break;
         case "pinSession":
           await this.setPinned(m.sessionId, m.pinned);
-          break;
-        case "slsLoad":
-        case "slsSave":
-        case "slsTest":
-          await this.handleSlsMessage(m, (e) => this.view?.webview.postMessage(e));
-          break;
-        case "slsGenerate":
-          await this.generateSlsMapping();
-          break;
-        case "openSlsConfig":
-          this.showSlsConfig();
           break;
         case "webviewError":
           this.output.appendLine(`[${new Date().toISOString()}] [webview] 侧边栏脚本错误: ${m.message}`);
@@ -1379,14 +1078,15 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
           break;
         case "ready":
           ctx.ready = true;
+          if (this.canSyncFolders) this.post(ctx, { kind: "folder_sync", running: this.folderSyncRunning });
           this.post(ctx, {
             kind: "config",
             permissionMode: this.config().get<string>("permissionMode", "default"),
             model: this.config().get<string>("model", ""),
             effort: this.config().get<string>("effort", ""),
-            slsConfigured: this.slsConfigured(),
             modEnterToSend: this.config().get<boolean>("modEnterToSend", false),
           });
+          if (this.remote && ctx.sessionId) await this.remote.sync();
           this.loadCtxSession(ctx);
           this.postActiveFile();
           if (ctx.pendingContext) {
@@ -1394,10 +1094,6 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
             // a normal removable chip now (never attach anything invisibly).
             this.post(ctx, { kind: "context_added", ...ctx.pendingContext });
             ctx.pendingContext = undefined;
-          }
-          if (ctx.pendingPrefill) {
-            this.post(ctx, { kind: "prefill", text: ctx.pendingPrefill });
-            ctx.pendingPrefill = undefined;
           }
           if (this.lastUsage) this.post(ctx, this.lastUsage); // show cached usage immediately
           this.fetchUsage();
@@ -1411,7 +1107,10 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
           this.fetchUsage(true);
           break;
         case "send":
-          await this.handleSend(ctx, m.text, m.context, m.images, m.files, m.sls);
+          await this.handleSend(ctx, m.text, m.context, m.images, m.files);
+          break;
+        case "syncFolders":
+          await this.syncFolders();
           break;
         case "editMessage":
           await this.editMessage(ctx, m.checkpointId, m.text, m.images);
@@ -1490,15 +1189,15 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
           this.refreshChangedFiles(ctx);
           break;
         case "revertFile":
-          this.revertFile(ctx, m.path);
+          await this.revertFile(ctx, m.path);
           this.refreshChangedFiles(ctx);
           break;
         case "acceptAll":
-          for (const f of this.getChangedFiles(ctx).files) ctx.checkpoints.accept(f.path);
+          for (const f of (await this.getChangedFiles(ctx)).files) ctx.checkpoints.accept(f.path);
           this.refreshChangedFiles(ctx);
           break;
         case "revertAll": {
-          const files = this.getChangedFiles(ctx).files;
+          const files = (await this.getChangedFiles(ctx)).files;
           if (files.length) {
             const ok = await vscode.window.showWarningMessage(
               `回滚全部 ${files.length} 个文件的改动？`,
@@ -1506,14 +1205,17 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
               "回滚全部",
             );
             if (ok === "回滚全部") {
-              for (const f of files) this.revertFile(ctx, f.path);
+              for (const f of files) await this.revertFile(ctx, f.path);
               this.refreshChangedFiles(ctx);
             }
           }
           break;
         }
         case "runInTerminal":
-          this.runInTerminal(m.code);
+          if (this.remote) {
+            const address = await this.remote.showTerminal(m.code);
+            vscode.window.createTerminal({ name: `Claude · ${this.remote.machine}`, shellPath: this.remote.core, shellArgs: ["attach", address], isTransient: true }).show();
+          } else this.runInTerminal(m.code);
           break;
         case "openFile":
           await this.openFile(ctx, m.path, m.line, m.endLine);
@@ -1529,6 +1231,14 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
         case "validateRefs": {
           // 逐个解析（含全工作区文件名搜索）——裸文件名 `bridge.js:282` 也算有效链接。
           const invalid: string[] = [];
+          if (this.remote) {
+            const resolved = await this.remote.resolve(m.refs.map((r) => r.path.replace(/:\d+(?:-\d+)?$/, "").trim()));
+            for (const r of m.refs) {
+              if (!resolved[r.path.replace(/:\d+(?:-\d+)?$/, "").trim()]) invalid.push(r.id);
+            }
+            if (invalid.length) this.post(ctx, { kind: "refs_validated", invalid });
+            break;
+          }
           for (const r of m.refs) {
             if (!(await this.fileRefResolves(r.path))) invalid.push(r.id);
           }
@@ -1548,6 +1258,46 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
     }
   }
 
+  private isFolderSyncTask(task: vscode.Task): boolean {
+    return task.name === FOLDER_SYNC_TASK && task.source === FOLDER_SYNC_SOURCE;
+  }
+
+  private setFolderSyncRunning(running: boolean): void {
+    this.folderSyncRunning = running;
+    for (const ctx of this.sessions) this.post(ctx, { kind: "folder_sync", running });
+  }
+
+  private reportFolderSync(exitCode: number | undefined): void {
+    if (exitCode === 0) void vscode.window.showInformationMessage("两台 Mac 文件同步完成。");
+    else if (exitCode === 2) void vscode.window.showWarningMessage("文件同步结束，有冲突或跳过项。详情见任务终端。");
+    else if (exitCode === 75) void vscode.window.showWarningMessage("另一个 VS Code 窗口正在同步两台 Mac。");
+    else if (exitCode !== undefined) void vscode.window.showErrorMessage("文件同步未完成。详情见任务终端。");
+  }
+
+  private async syncFolders(): Promise<void> {
+    if (!this.canSyncFolders || this.folderSyncRunning) return;
+    const home = os.homedir();
+    const command = path.join(home, ".local", "bin", "git-folder-sync");
+    if (!fs.existsSync(command)) {
+      void vscode.window.showErrorMessage(`找不到文件同步命令 ${command}。`);
+      return;
+    }
+    this.setFolderSyncRunning(true);
+    try {
+      const lockPath = path.join(home, ".claude-chat", "folder-sync.lock");
+      fs.mkdirSync(path.dirname(lockPath), { recursive: true });
+      const task = new vscode.Task(
+        { type: "process" }, vscode.TaskScope.Workspace, FOLDER_SYNC_TASK, FOLDER_SYNC_SOURCE,
+        new vscode.ProcessExecution("/usr/bin/python3", ["-c", SYNC_WITH_LOCK, command, lockPath], { cwd: home }),
+      );
+      task.presentationOptions = { reveal: vscode.TaskRevealKind.Always, panel: vscode.TaskPanelKind.Dedicated, clear: true, echo: false, showReuseMessage: false };
+      await vscode.tasks.executeTask(task);
+    } catch (error) {
+      this.setFolderSyncRunning(false);
+      void vscode.window.showErrorMessage(`无法启动文件同步。${error instanceof Error ? error.message : String(error)}`);
+    }
+  }
+
   /** On a chat panel's webview load, render its session (or last/blank). */
   private loadCtxSession(ctx: SessionCtx): void {
     if (ctx.draft || ctx.draftImages?.length)
@@ -1564,7 +1314,7 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
     // Revived panel (no serialized state) — restore the last session used, or
     // fall back to blank. Never claim a session another live tab already holds:
     // two tabs on one session = two processes forking one transcript.
-    let sid = this.context.workspaceState.get<string>(LAST_SESSION_KEY);
+    let sid = this.context.workspaceState.get<string>(this.lastSessionKey);
     if (sid) {
       for (const other of this.sessions) {
         if (other !== ctx && other.sessionId === sid) {
@@ -1608,7 +1358,7 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
    *  且不带 --resume，模型因此完全看不到之前的历史。 */
   private async newContext(
     ctx: SessionCtx,
-    m: { text?: string; context?: string; images?: { mediaType: string; data: string }[]; files?: string[]; sls?: boolean },
+    m: { text?: string; context?: string; images?: { mediaType: string; data: string }[]; files?: string[] },
   ): Promise<void> {
     const old = ctx.sessionId;
     ctx.proc?.dispose();
@@ -1628,7 +1378,7 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
     this.refreshChangedFiles(ctx);
     this.refreshSessions();
     if (m.text || m.images?.length) {
-      await this.handleSend(ctx, m.text ?? "", m.context, m.images, m.files, m.sls);
+      await this.handleSend(ctx, m.text ?? "", m.context, m.images, m.files);
     }
   }
 
@@ -1638,26 +1388,23 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
     context?: string,
     images?: { mediaType: string; data: string }[],
     files?: string[],
-    sls?: boolean,
   ): Promise<void> {
     // ONLY what the webview sent — a host-side fallback here once re-attached a
     // selection whose chip the user had already removed (invisible attach).
     let attached = context;
     const mySeq = (ctx.sendSeq = (ctx.sendSeq ?? 0) + 1);
+    if (ctx.sessionId && this.remote) {
+      try { await this.remote.sync(); } catch (err) {
+        this.post(ctx, { kind: "error", message: `无法读取远端会话：${String(err)}` });
+        this.post(ctx, { kind: "busy", busy: false });
+        return;
+      }
+    }
     if (files && files.length) {
       const fileCtx = this.buildFileContext(files);
       attached = attached ? `${fileCtx}\n\n${attached}` : fileCtx;
     }
-    // SLS 开关打开：把日志工具用法作为隐藏上下文随本条消息带上（不改系统提示，逐条生效）。
-    // 用专用标记包起来，重载会话时解析器会剥掉正文、只留一个「SLS日志」chip，不整段渲染。
-    if (sls) {
-      const snip = this.slsSystemPromptSnippet();
-      if (snip) {
-        const block = `${SLS_CTX_OPEN}\n${snip}\n${SLS_CTX_CLOSE}`;
-        attached = attached ? `${block}\n\n${attached}` : block;
-      }
-    }
-    const proc = await this.ensureProcess(ctx);
+    let proc = await this.ensureProcess(ctx);
     if (!proc) {
       // Spawn failed — release the composer or the tab is stuck busy forever.
       this.post(ctx, { kind: "busy", busy: false });
@@ -1672,8 +1419,9 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
       await Promise.race([inflight.promise, new Promise<void>((r) => setTimeout(r, 45_000))]);
       this.output.appendLine(`[prewarm] 发送等待预热 ${Date.now() - t0}ms 后放行`);
     }
+    if (proc.isExited) proc = await this.ensureProcess(ctx);
     // The user hit Stop after this send started (e.g. while spawning) — drop it.
-    if ((ctx.stopSeq ?? -1) >= mySeq) {
+    if (!proc || (ctx.stopSeq ?? -1) >= mySeq) {
       this.post(ctx, { kind: "busy", busy: false });
       return;
     }
@@ -1824,7 +1572,6 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
         permissionMode: m,
         model: this.config().get<string>("model", ""),
         effort: this.config().get<string>("effort", ""),
-        slsConfigured: this.slsConfigured(),
         modEnterToSend: this.config().get<boolean>("modEnterToSend", false),
       };
       for (const c of this.sessions) this.post(c, cfg);
@@ -1892,11 +1639,12 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
 
   private async openDiff(ctx: SessionCtx, absPath: string): Promise<void> {
     const original = ctx.checkpoints.originalOf(absPath);
-    const rel = vscode.workspace.asRelativePath(absPath);
+    const rel = this.remote ? path.posix.relative(this.remote.cwd, absPath) : vscode.workspace.asRelativePath(absPath);
     const left = vscode.Uri.from({ scheme: ORIG_SCHEME, path: absPath });
-    const exists = fs.existsSync(absPath);
+    const remoteValue = this.remote ? (await this.remote.snapshot([absPath], MAX_SNAPSHOT_BYTES))[absPath] : undefined;
+    const exists = this.remote ? !!remoteValue && "text" in remoteValue && remoteValue.text !== null : fs.existsSync(absPath);
     const right = exists
-      ? vscode.Uri.file(absPath)
+      ? this.workspaceFileUri(absPath)
       : vscode.Uri.from({ scheme: ORIG_SCHEME, path: absPath, query: "empty" });
     const tag = original == null ? "新增" : exists ? "改动" : "删除";
     await vscode.commands.executeCommand("vscode.diff", left, right, `${rel} (Claude ${tag})`, {
@@ -1906,7 +1654,7 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
     // Jump to the first changed line (the modified side is the active editor).
     if (exists && typeof original === "string") {
       try {
-        const current = fs.readFileSync(absPath, "utf8");
+        const current = remoteValue && "text" in remoteValue ? remoteValue.text ?? "" : fs.readFileSync(absPath, "utf8");
         const line = firstChangedLine(original, current);
         const ed = vscode.window.activeTextEditor;
         if (ed && line >= 0) {
@@ -1921,8 +1669,15 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
   }
 
   /** Revert a file to its pre-edit baseline, then drop it from the change list. */
-  private revertFile(ctx: SessionCtx, absPath: string): void {
+  private async revertFile(ctx: SessionCtx, absPath: string): Promise<void> {
     const base = ctx.checkpoints.originalOf(absPath);
+    if (this.remote) {
+      if (base === undefined) return;
+      await this.remote.writeFile(absPath, base);
+      ctx.checkpoints.accept(absPath);
+      this.origChanged.fire(this.workspaceFileUri(absPath));
+      return;
+    }
     try {
       if (base === null) {
         if (fs.existsSync(absPath)) fs.unlinkSync(absPath); // created by Claude -> remove
@@ -1968,27 +1723,59 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
     await Promise.race([Promise.all(saves), new Promise<void>((r) => setTimeout(r, 2000))]);
   }
 
+  private async snapshotRemoteTool(ctx: SessionCtx, name: string, input: Record<string, unknown>): Promise<void> {
+    const remote = this.remote;
+    if (!remote || !this.config().get("snapshotFilesForRestore", true)) return;
+    let paths: string[] = [];
+    if (name === "Bash" && typeof input.command === "string") {
+      paths = bashWritePaths(input.command, remote.cwd, true);
+    } else if (FILE_TOOLS.has(name)) {
+      const file = input.file_path ?? input.notebook_path;
+      if (typeof file === "string") paths = [path.posix.resolve(remote.cwd, file)];
+    }
+    if (!paths.length) return;
+    const checkpoints = ctx.checkpoints;
+    let snapshots;
+    try { snapshots = await remote.snapshot(paths, MAX_SNAPSHOT_BYTES); } catch (err) {
+      this.output.appendLine(`[remote snapshot] ${String(err)}`);
+      snapshots = Object.fromEntries(paths.map((file) => [file, { skipped: true as const }]));
+    }
+    if (ctx.checkpoints === checkpoints) {
+      for (const [file, snapshot] of Object.entries(snapshots)) checkpoints.snapshotRemote(file, snapshot);
+    }
+  }
+
   private refreshChangedFiles(ctx: SessionCtx): void {
     // Detached/closed panels can't render this anyway — skip the (expensive)
     // per-file LCS diff instead of computing it for a no-op post.
     if (!this.alive(ctx)) return;
-    const { files, totalAdded, totalRemoved } = this.getChangedFiles(ctx);
-    for (const f of files) this.origChanged.fire(vscode.Uri.from({ scheme: ORIG_SCHEME, path: f.path }));
-    this.post(ctx, { kind: "changed_files", files, totalAdded, totalRemoved });
+    const generation = ctx.changedFilesGeneration = (ctx.changedFilesGeneration ?? 0) + 1;
+    void this.getChangedFiles(ctx).then(({ files, totalAdded, totalRemoved }) => {
+      if (ctx.changedFilesGeneration !== generation) return;
+      for (const f of files) {
+        this.origChanged.fire(vscode.Uri.from({ scheme: ORIG_SCHEME, path: f.path }));
+        if (this.remote) this.origChanged.fire(this.workspaceFileUri(f.path));
+      }
+      this.post(ctx, { kind: "changed_files", files, totalAdded, totalRemoved });
+    }, (err) => this.output.appendLine(`[changed files] ${String(err)}`));
   }
 
-  private getChangedFiles(ctx: SessionCtx): { files: ChangedFile[]; totalAdded: number; totalRemoved: number } {
+  private async getChangedFiles(ctx: SessionCtx): Promise<{ files: ChangedFile[]; totalAdded: number; totalRemoved: number }> {
     const files: ChangedFile[] = [];
     let totalAdded = 0;
     let totalRemoved = 0;
-    for (const p of ctx.checkpoints.changedPaths()) {
+    const paths = ctx.checkpoints.changedPaths();
+    const remoteFiles = this.remote && paths.length ? await this.remote.snapshot(paths, MAX_SNAPSHOT_BYTES) : undefined;
+    for (const p of paths) {
       const original = ctx.checkpoints.originalOf(p); // string | null | undefined
       if (original === undefined) continue;
-      const exists = fs.existsSync(p);
+      const remoteValue = remoteFiles?.[p];
+      if (this.remote && (!remoteValue || !("text" in remoteValue))) continue;
+      const exists = remoteValue && "text" in remoteValue ? remoteValue.text !== null : fs.existsSync(p);
       let current = "";
       if (exists) {
         try {
-          current = fs.readFileSync(p, "utf8");
+          current = remoteValue && "text" in remoteValue ? remoteValue.text ?? "" : fs.readFileSync(p, "utf8");
         } catch {
           continue;
         }
@@ -1996,7 +1783,8 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
       const status: ChangedFile["status"] = original === null ? "added" : exists ? "modified" : "deleted";
       const { added, removed } = diffCounts(original ?? "", current);
       if (added === 0 && removed === 0) continue; // no net change
-      files.push({ path: p, rel: vscode.workspace.asRelativePath(p), added, removed, status });
+      const rel = this.remote ? path.posix.relative(this.remote.cwd, p) : vscode.workspace.asRelativePath(p);
+      files.push({ path: p, rel, added, removed, status });
       totalAdded += added;
       totalRemoved += removed;
     }
@@ -2039,9 +1827,11 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
     let newId: string;
     try {
       const { forkSession, getSessionInfo } = await import("@anthropic-ai/claude-agent-sdk");
-      const info = await getSessionInfo(ctx.sessionId).catch(() => undefined);
+      const storage = this.remote ? { dir: this.remote.cwd, sessionStore: this.remote.sdkStore } : {};
+      const info = await getSessionInfo(ctx.sessionId, storage).catch(() => undefined);
       const title = info?.customTitle ?? info?.summary;
-      newId = (await forkSession(ctx.sessionId, { upToMessageId: leaf, ...(title ? { title } : {}) })).sessionId;
+      newId = (await forkSession(ctx.sessionId, { ...storage, upToMessageId: leaf, ...(title ? { title } : {}) })).sessionId;
+      await this.remote?.sync();
     } catch (err) {
       this.output.appendLine(`[fork] ${String(err)}`);
       this.post(ctx, { kind: "error", message: `派生失败：${String(err)}` });
@@ -2101,8 +1891,11 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
   }
 
   /** 回滚文件 + 丢弃截点及之后的还原点。合成还原点没有快照：只丢弃、不回滚。 */
-  private cpRestore(ctx: SessionCtx, checkpointId: string, cutLine: number) {
-    if (!checkpointId.startsWith("turn:")) return ctx.checkpoints.restore(checkpointId);
+  private async cpRestore(ctx: SessionCtx, checkpointId: string, cutLine: number) {
+    if (!checkpointId.startsWith("turn:")) {
+      const remote = this.remote;
+      return remote ? ctx.checkpoints.restore(checkpointId, (file, content) => remote.writeFile(file, content)) : ctx.checkpoints.restore(checkpointId);
+    }
     const t = this.syntheticTurn(ctx, checkpointId);
     if (!t) return undefined;
     ctx.checkpoints.pruneFrom(cutLine);
@@ -2121,31 +1914,34 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
     ctx: SessionCtx,
     checkpointId: string,
     cutLine: number,
-  ): Promise<{ result: NonNullable<ReturnType<CheckpointManager["restore"]>>; rewoundToStart: boolean }> {
+  ): Promise<{ result: NonNullable<Awaited<ReturnType<CheckpointManager["restore"]>>>; rewoundToStart: boolean }> {
     const oldId = ctx.sessionId;
     // 截点之前没有任何真人提问（还原到第一条消息之前）= 清空对话重来，不派生。
     const hasEarlierTurn = !!oldId && cutLine > 0 && this.store.userTurnLines(oldId).some((t) => t.line <= cutLine);
     const leaf = hasEarlierTurn ? this.store.rewindLeafFor(oldId!, cutLine) : undefined;
     if (!oldId || !leaf) {
       // 截点之前没有任何链记录 = 回到第一条消息之前：回滚文件后转为全新对话。
-      const result = this.cpRestore(ctx, checkpointId, cutLine);
+      const result = await this.cpRestore(ctx, checkpointId, cutLine);
       if (!result) throw new Error("找不到该还原点");
       ctx.sessionId = undefined;
       ctx.checkpoints.clear();
       return { result, rewoundToStart: true };
     }
     const { forkSession, getSessionInfo } = await import("@anthropic-ai/claude-agent-sdk");
-    const info = await getSessionInfo(oldId).catch(() => undefined);
+    const storage = this.remote ? { dir: this.remote.cwd, sessionStore: this.remote.sdkStore } : {};
+    const info = await getSessionInfo(oldId, storage).catch(() => undefined);
     const title = info?.customTitle ?? info?.summary;
-    const newId = (await forkSession(oldId, { upToMessageId: leaf, ...(title ? { title } : {}) })).sessionId;
-    const result = this.cpRestore(ctx, checkpointId, cutLine);
+    const newId = (await forkSession(oldId, { ...storage, upToMessageId: leaf, ...(title ? { title } : {}) })).sessionId;
+    await this.remote?.sync();
+    const result = await this.cpRestore(ctx, checkpointId, cutLine);
     if (!result) {
-      this.store.delete(newId);
+      if (this.remote) await this.remote.delete(newId);
+      else this.store.delete(newId);
       throw new Error("找不到该还原点");
     }
     ctx.checkpoints.migrateTo(newId, this.store.userTurnLines(newId));
     ctx.sessionId = newId;
-    void this.context.workspaceState.update(LAST_SESSION_KEY, newId);
+    void this.context.workspaceState.update(this.lastSessionKey, newId);
     // 旧会话退场：后台池里若还挂着它的进程一并停掉；删文件与附属目录；垂死 CLI
     // 可能在 unlink 之后把旧文件刷回来，复用删除会话的防复活复查。
     const det = this.detached.get(oldId);
@@ -2153,7 +1949,8 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
       if (det.proc) await det.proc.disposeAndWait();
       this.detached.delete(oldId);
     }
-    this.store.delete(oldId);
+    if (this.remote) await this.remote.delete(oldId);
+    else this.store.delete(oldId);
     this.sweepResurrected([oldId]);
     this.refreshSessions();
     this.output.appendLine(`[restore] ${oldId.slice(0, 8)} → 派生 ${newId.slice(0, 8)} 替换（回退点 ${leaf.slice(0, 8)}，还原点 ${ctx.checkpoints.list().length} 个）`);
@@ -2240,7 +2037,7 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
     this.post(ctx, { kind: "busy", busy: false });
 
     // 2) 校验已过、进程已停——派生替换 + 回滚文件 + 迁移还原点（见 forkRewind）。
-    let rewind: { result: NonNullable<ReturnType<CheckpointManager["restore"]>>; rewoundToStart: boolean };
+    let rewind: { result: NonNullable<Awaited<ReturnType<CheckpointManager["restore"]>>>; rewoundToStart: boolean };
     try {
       rewind = await this.forkRewind(ctx, checkpointId, meta.truncateLine);
     } catch (err) {
@@ -2289,6 +2086,8 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
   // -- Process management --------------------------------------------------
 
   private ensureProcess(ctx: SessionCtx): Promise<ClaudeProcess | undefined> {
+    const renaming = ctx.sessionId ? this.sessionRenames.get(ctx.sessionId) : undefined;
+    if (renaming) return renaming.catch(() => undefined).then(() => this.ensureProcess(ctx));
     // `starting` first: spawnProcess assigns ctx.proc BEFORE the initialize
     // handshake finishes, and sendUserMessage on an uninitialized proc rejects
     // the send (returns false). Wait for the in-flight start instead.
@@ -2307,6 +2106,13 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
   }
 
   private async spawnProcess(ctx: SessionCtx): Promise<ClaudeProcess | undefined> {
+    const remote = this.remote;
+    if (remote && !remote.cwd) {
+      try { await remote.sync(); } catch (err) {
+        this.post(ctx, { kind: "error", message: `无法连接 Herdr 远端 ${remote.machine}：${String(err)}` });
+        return undefined;
+      }
+    }
     const isResume = !!ctx.sessionId;
     const sessionId = ctx.sessionId ?? randomUUID();
     if (!isResume) {
@@ -2315,22 +2121,24 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
     }
     const proc = new ClaudeProcess(
       {
-        claudePath: this.config().get<string>("claudePath", "claude"),
-        cwd: this.cwd(),
+        claudePath: remote?.cli ?? this.config().get<string>("claudePath", "claude"),
+        spawnRemote: remote ? (options, stderr) => remote.spawn(options, stderr) : undefined,
+        cwd: remote?.cwd ?? this.cwd(),
         model: this.config().get<string>("model", "") || undefined,
         effort: this.config().get<string>("effort", "") || undefined,
         permissionMode: this.config().get<string>("permissionMode", "default"),
         resumeSessionId: isResume ? sessionId : undefined,
         sessionId: isResume ? undefined : sessionId,
-        addDirs: this.workspaceDirs(),
+        addDirs: remote ? undefined : this.workspaceDirs(),
         appendSystemPrompt: this.config().get<string>("appendSystemPrompt", "") || undefined,
       },
       {
         emit: (e) => this.handleEmit(ctx, e),
-        onPreTool: (name, input) => this.autosaveBefore(name, input),
+        onPreTool: (name, input) => remote ? this.snapshotRemoteTool(ctx, name, input) : this.autosaveBefore(name, input),
         onPermission: (req) => this.onPermission(ctx, req),
         onSessionId: (id, resumed) => this.onSessionId(ctx, id, resumed),
         onClose: (code) => this.onProcessClose(ctx, code, proc),
+        onWeeklyUsage: (percent, resetsAt) => this.updateWeeklyUsage(percent, resetsAt),
       },
     );
     ctx.proc = proc;
@@ -2352,7 +2160,9 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
       const hint = /not found|ENOENT|no such file/i.test(raw)
         ? `\n请检查设置 claudeChat.claudePath，或确认 \`claude\` 在 PATH 中（终端里 \`claude --version\` 能跑通）。`
         : "";
-      this.post(ctx, { kind: "error", message: `初始化 claude 失败: ${raw}${hint}` });
+      this.post(ctx, { kind: "error", message: remote
+        ? `初始化远端 Claude (${remote.machine}) 失败：${raw}\n请确认 Herdr 已连接，且远端 CLI 路径和工作目录正确。`
+        : `初始化 claude 失败: ${raw}${hint}` });
       ctx.proc = undefined;
       // A brand-new tab minted this sessionId but the CLI never created the
       // session. Keeping it would make every retry `--resume <ghost>` and fail
@@ -2554,17 +2364,19 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
     };
     // 系统提示/历史前缀必须与 spawnProcess 完全一致 —— 缓存按前缀精确匹配。
     // effort 是请求级参数、不进缓存前缀，预热用 low 省 token（不用思考半天）。
+    const remote = this.remote;
     const proc = new ClaudeProcess(
       {
-        claudePath: this.config().get<string>("claudePath", "claude"),
-        cwd: this.cwd(),
+        claudePath: remote?.cli ?? this.config().get<string>("claudePath", "claude"),
+        spawnRemote: remote ? (options, stderr) => remote.spawn(options, stderr) : undefined,
+        cwd: remote?.cwd ?? this.cwd(),
         model: this.config().get<string>("model", "") || undefined,
         effort: "low",
         permissionMode: this.config().get<string>("permissionMode", "default"),
         resumeSessionId: sid,
         forkNoPersist: true,
         maxTurns: 1, // 一轮即停：即使模型想调工具也不会执行
-        addDirs: this.workspaceDirs(),
+        addDirs: remote ? undefined : this.workspaceDirs(),
         appendSystemPrompt: this.config().get<string>("appendSystemPrompt", "") || undefined,
       },
       {
@@ -2933,266 +2745,6 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
 </html>`;
   }
 
-
-  /** 独立的 SLS 多账号配置面板：卡片列表 → 详情编辑两级结构。 */
-  private slsHtml(): string {
-    const nonce = randomUUID().replace(/-/g, "");
-    return /* html */ `<!DOCTYPE html>
-<html lang="zh">
-<head>
-<meta charset="UTF-8" />
-<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; script-src 'nonce-${nonce}'" />
-<style>
-  body { font-family: var(--vscode-font-family); color: var(--vscode-foreground); background: var(--vscode-editor-background); margin: 0; display: flex; justify-content: center; }
-  .wrap { width: 100%; max-width: 620px; padding: 22px 20px 48px; box-sizing: border-box; display: flex; flex-direction: column; gap: 14px; }
-  h2 { margin: 0; font-size: 16px; }
-  h3 { margin: 0; font-size: 14px; }
-  .hint { font-size: 12px; opacity: .75; line-height: 1.7; margin: -4px 0 2px; }
-  .hidden { display: none !important; }
-  /* 两个视图都是纵向堆叠、统一间距 */
-  #view-list, #view-detail { display: flex; flex-direction: column; gap: 14px; }
-  /* ---- 列表视图 ---- */
-  .sec-h { display: flex; align-items: baseline; gap: 8px; margin-top: 4px; }
-  .sec-h .t { font-size: 12px; font-weight: 600; opacity: .85; }
-  .sec-h .c { font-size: 11px; opacity: .55; }
-  .cards { display: flex; flex-direction: column; gap: 10px; }
-  .card { display: flex; align-items: center; gap: 14px; padding: 14px 16px; border: 1px solid var(--vscode-panel-border, rgba(127,127,127,.28)); border-radius: 10px; background: var(--vscode-textCodeBlock-background, rgba(127,127,127,.06)); cursor: pointer; transition: border-color .12s, background .12s, transform .12s; }
-  .card:hover { border-color: var(--vscode-focusBorder, #3794ff); background: var(--vscode-list-hoverBackground, rgba(127,127,127,.12)); }
-  .card .ic { flex: 0 0 auto; width: 40px; height: 40px; border-radius: 10px; display: flex; align-items: center; justify-content: center; background: rgba(127,127,127,.12); color: var(--vscode-foreground); }
-  .card .ic svg { width: 20px; height: 20px; opacity: .85; }
-  .card .body { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 4px; }
-  .card .nm { font-size: 13.5px; font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-  .card .meta { font-size: 11.5px; opacity: .65; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-  .card .right { flex: 0 0 auto; display: flex; align-items: center; gap: 10px; }
-  .card .pill { font-size: 10.5px; padding: 3px 9px; border-radius: 9px; white-space: nowrap; }
-  .card .pill.ok { color: #3fb950; background: rgba(63,185,80,.14); }
-  .card .pill.no { color: var(--vscode-descriptionForeground, #999); background: rgba(127,127,127,.14); }
-  .card .del { width: 26px; height: 26px; padding: 0; border: none; border-radius: 6px; background: none; color: var(--vscode-descriptionForeground, #999); cursor: pointer; font-size: 16px; line-height: 1; opacity: .6; }
-  .card:hover .del { opacity: 1; }
-  .card .del:hover { color: var(--vscode-errorForeground, #e5534b); background: rgba(127,127,127,.15); }
-  .card .chev { color: var(--vscode-descriptionForeground, #999); opacity: .5; font-size: 14px; }
-  .add-card { display: flex; align-items: center; justify-content: center; gap: 8px; width: 100%; box-sizing: border-box; padding: 14px; border: 1px dashed var(--vscode-panel-border, rgba(127,127,127,.45)); border-radius: 10px; background: none; color: var(--vscode-foreground); cursor: pointer; font: inherit; font-size: 12.5px; opacity: .85; }
-  .add-card:hover { opacity: 1; border-color: var(--vscode-focusBorder, #3794ff); background: var(--vscode-list-hoverBackground, rgba(127,127,127,.08)); }
-  /* ---- 详情视图 ---- */
-  .detail-head { display: flex; align-items: center; gap: 10px; }
-  .back { flex: 0 0 auto; font: inherit; font-size: 12.5px; cursor: pointer; border: 1px solid var(--vscode-panel-border, rgba(127,127,127,.35)); border-radius: 6px; background: none; color: var(--vscode-foreground); padding: 5px 11px; }
-  .back:hover { background: var(--vscode-toolbar-hoverBackground, rgba(127,127,127,.15)); }
-  label.f, .f { display: flex; flex-direction: column; gap: 5px; font-size: 12px; }
-  label.f > span, .f > span { font-weight: 600; opacity: .85; }
-  input[type=text], input[type=password], textarea { width: 100%; box-sizing: border-box; background: var(--vscode-input-background); color: var(--vscode-input-foreground);
-    border: 1px solid var(--vscode-input-border, rgba(127,127,127,.35)); border-radius: 6px; padding: 7px 9px; font: inherit; font-size: 12.5px; }
-  input:focus, textarea:focus { outline: none; border-color: var(--vscode-focusBorder, #3794ff); }
-  textarea { min-height: 120px; resize: vertical; font-family: var(--vscode-editor-font-family, ui-monospace, monospace); line-height: 1.5; }
-  textarea.bad { border-color: var(--vscode-errorForeground, #e5534b); }
-  .pw { display: flex; gap: 6px; }
-  .pw input { flex: 1; }
-  .eye { flex: 0 0 auto; width: 36px; display: flex; align-items: center; justify-content: center; border: 1px solid var(--vscode-input-border, rgba(127,127,127,.35)); border-radius: 6px; background: none; color: var(--vscode-descriptionForeground, #999); cursor: pointer; }
-  .eye:hover { color: var(--vscode-foreground); background: var(--vscode-toolbar-hoverBackground, rgba(127,127,127,.15)); }
-  .lsh { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
-  .lsh > span:first-child { font-weight: 600; opacity: .85; font-size: 12px; }
-  .lsh .btns { display: flex; gap: 6px; }
-  .mini { font: inherit; font-size: 12px; cursor: pointer; border-radius: 6px; border: 1px solid var(--vscode-panel-border, rgba(127,127,127,.35)); background: none; color: var(--vscode-foreground); padding: 5px 10px; }
-  .mini:hover { background: var(--vscode-toolbar-hoverBackground, rgba(127,127,127,.15)); }
-  .envs { display: flex; flex-direction: column; gap: 6px; }
-  .env-row { display: flex; gap: 6px; align-items: center; }
-  .env-row input { flex: 1; }
-  .env-row .del { flex: 0 0 auto; width: 28px; padding: 0; height: 30px; border: 1px solid var(--vscode-panel-border, rgba(127,127,127,.35)); border-radius: 6px; background: none; color: var(--vscode-errorForeground, #e5534b); cursor: pointer; }
-  .env-add { align-self: flex-start; font: inherit; font-size: 12px; cursor: pointer; border: 1px dashed var(--vscode-panel-border, rgba(127,127,127,.4)); border-radius: 6px; background: none; color: var(--vscode-foreground); padding: 5px 10px; }
-  .sub { font-size: 11px; opacity: .65; line-height: 1.7; }
-  .sub code { background: var(--vscode-textCodeBlock-background, rgba(127,127,127,.14)); padding: 1px 5px; border-radius: 4px; }
-  .status { font-size: 12px; line-height: 1.6; padding: 7px 10px; border-radius: 6px; white-space: pre-wrap; word-break: break-all; background: var(--vscode-textCodeBlock-background, rgba(127,127,127,.12)); }
-  .status.hidden { display: none; }
-  .status.ok { color: #3fb950; }
-  .status.err { color: var(--vscode-errorForeground, #e5534b); }
-  .status.wait { opacity: .8; }
-  .imp { font-size: 11px; opacity: .7; line-height: 1.6; }
-  .imp:empty { display: none; }
-  .acts { display: flex; gap: 10px; margin-top: 2px; }
-  button.btn { flex: 1; padding: 8px 0; font: inherit; font-size: 12.5px; cursor: pointer; border-radius: 6px; border: 1px solid var(--vscode-panel-border, rgba(127,127,127,.35)); background: none; color: var(--vscode-foreground); }
-  button.btn.primary { background: var(--vscode-button-background); color: var(--vscode-button-foreground); border-color: transparent; }
-  button.btn.danger { color: var(--vscode-errorForeground, #e5534b); border-color: rgba(229,83,75,.4); flex: 0 0 auto; padding: 8px 14px; }
-  button.btn:hover { filter: brightness(1.1); }
-  button.btn:disabled { opacity: .5; cursor: default; }
-</style>
-</head>
-<body>
-<div class="wrap">
-  <h2>SLS 日志配置</h2>
-
-  <div id="view-list">
-    <p class="hint">配置后 Claude 可直接查询阿里云 SLS 后端日志。<b>不同阿里云账号各建一个配置</b>，查询时按业务项目名自动路由到对应账号。建议用只读子账号 AccessKey，仅存本机（权限 600）。</p>
-    <div class="sec-h"><span class="t">账号</span><span id="cnt" class="c"></span></div>
-    <div id="cards" class="cards"></div>
-    <button id="add" class="add-card">＋ 新增账号配置</button>
-  </div>
-
-  <div id="view-detail" class="hidden">
-    <div class="detail-head">
-      <button id="back" class="back">← 返回</button>
-      <h3 id="detail-title">编辑账号</h3>
-    </div>
-    <label class="f"><span>账号名</span><input id="acct-name" type="text" placeholder="如 gameserver（用于区分与自动路由）" spellcheck="false" /></label>
-    <label class="f"><span>Endpoint（地域）</span><input id="endpoint" type="text" placeholder="cn-hangzhou.log.aliyuncs.com" spellcheck="false" /></label>
-    <label class="f"><span>AccessKey ID</span><input id="ak-id" type="text" placeholder="LTAI…" spellcheck="false" autocomplete="off" /></label>
-    <div class="f"><span>AccessKey Secret</span>
-      <div class="pw"><input id="ak-secret" type="password" placeholder="仅存本机" spellcheck="false" autocomplete="off" /><button id="ak-eye" class="eye" type="button" title="显示/隐藏"></button></div>
-    </div>
-    <div class="f">
-      <div class="lsh"><span>环境 → SLS Project</span></div>
-      <div id="envs" class="envs"></div>
-      <div class="sub"><code>dev</code>=测试/开发、<code>pro</code>=生产/线上；也可自定义环境名。留空的行保存时自动忽略。</div>
-    </div>
-    <div class="f">
-      <div class="lsh"><span>项目日志映射（JSON）</span>
-        <div class="btns"><button id="gen" class="mini" title="让 Claude 扫描工作区 Spring Boot 配置自动生成，需先填好连接信息并保存">AI 生成配置</button>
-          <button id="tpl" class="mini" title="测试连接后可根据实际 logstore 生成模板">生成模板</button></div></div>
-      <textarea id="logs" spellcheck="false" placeholder='{&#10;  "order": { "info": "order-info", "error": "order-error" },&#10;  "user":  { "info": "user-info",  "error": "user-error" }&#10;}'></textarea>
-      <div class="sub">每个业务项目 → info / 异常两个 logstore，各环境共用此映射。查询示例：<code>sls -q "*" --env pro --app order</code>（默认查 error，加 <code>--kind info</code> 查 info）。</div>
-    </div>
-    <div id="status" class="status hidden"></div>
-    <div id="imp" class="imp"></div>
-    <div class="acts">
-      <button id="test" class="btn">测试连接</button>
-      <button id="save" class="btn primary">保存</button>
-      <button id="del-detail" class="btn danger">删除</button>
-    </div>
-  </div>
-</div>
-<script nonce="${nonce}">
-  const vscode = acquireVsCodeApi();
-  window.addEventListener("error", (e) => { try { vscode.postMessage({ type: "webviewError", message: String(e.message || e) }); } catch {} });
-  const $ = (id) => document.getElementById(id);
-  const EYE = '<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round" style="width:15px;height:15px;display:block"><path d="M1.8 8s2.3-4.2 6.2-4.2S14.2 8 14.2 8s-2.3 4.2-6.2 4.2S1.8 8 1.8 8z"/><circle cx="8" cy="8" r="2"/></svg>';
-  const EYE_OFF = '<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round" style="width:15px;height:15px;display:block"><path d="M1.8 8s2.3-4.2 6.2-4.2S14.2 8 14.2 8s-2.3 4.2-6.2 4.2S1.8 8 1.8 8z"/><circle cx="8" cy="8" r="2"/><path d="M2.5 2.5l11 11"/></svg>';
-  let accounts = [], editing = -1, lastStores = [];
-
-  function seed() { return { name: "", endpoint: "", accessKeyId: "", accessKeySecret: "", projects: { dev: "", pro: "" }, logs: {} }; }
-  function configured(a) { return !!(a.endpoint && a.logs && Object.keys(a.logs).length); }
-
-  // ---- 视图切换 ----
-  function showList() { editing = -1; $("view-detail").classList.add("hidden"); $("view-list").classList.remove("hidden"); renderCards(); }
-  function showDetail(i) { editing = i; fillForm(accounts[i]); $("detail-title").textContent = accounts[i].name ? ("编辑 · " + accounts[i].name) : "新账号"; $("view-list").classList.add("hidden"); $("view-detail").classList.remove("hidden"); $("del-detail").classList.toggle("hidden", accounts.length <= 1); }
-
-  // ---- 列表卡片 ----
-  function renderCards() {
-    const box = $("cards"); box.innerHTML = "";
-    accounts.forEach((a, i) => {
-      const card = document.createElement("div"); card.className = "card";
-      const ic = document.createElement("div"); ic.className = "ic";
-      ic.innerHTML = '<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.3" stroke-linecap="round" stroke-linejoin="round"><ellipse cx="8" cy="4" rx="5" ry="2"/><path d="M3 4v8c0 1.1 2.24 2 5 2s5-.9 5-2V4"/><path d="M3 8c0 1.1 2.24 2 5 2s5-.9 5-2"/></svg>';
-      const body = document.createElement("div"); body.className = "body";
-      const nm = document.createElement("div"); nm.className = "nm"; nm.textContent = a.name || ("账号" + (i + 1));
-      const meta = document.createElement("div"); meta.className = "meta";
-      const napp = a.logs ? Object.keys(a.logs).length : 0;
-      meta.textContent = a.endpoint ? (a.endpoint + " · " + napp + " 个项目") : "未配置";
-      body.append(nm, meta);
-      const pill = document.createElement("span"); const ok = configured(a);
-      pill.className = "pill " + (ok ? "ok" : "no"); pill.textContent = ok ? "已配置" : "未完成";
-      const del = document.createElement("button"); del.className = "del"; del.title = "删除此账号"; del.textContent = "×";
-      del.addEventListener("click", (e) => { e.stopPropagation(); if (accounts.length <= 1) { accounts = [seed()]; } else { accounts.splice(i, 1); } persist(); renderCards(); });
-      const chev = document.createElement("span"); chev.className = "chev"; chev.textContent = "›";
-      const right = document.createElement("div"); right.className = "right"; right.append(pill, del, chev);
-      card.append(ic, body, right);
-      card.addEventListener("click", () => showDetail(i));
-      box.appendChild(card);
-    });
-    $("cnt").textContent = accounts.length + " 个";
-  }
-
-  // ---- 环境行 ----
-  function envRow(env, project) {
-    const row = document.createElement("div"); row.className = "env-row";
-    const a = document.createElement("input"); a.type = "text"; a.className = "env"; a.placeholder = "环境名"; a.spellcheck = false; a.value = env || "";
-    const b = document.createElement("input"); b.type = "text"; b.className = "proj"; b.placeholder = "SLS Project 名"; b.spellcheck = false; b.value = project || "";
-    const d = document.createElement("button"); d.type = "button"; d.className = "del"; d.title = "删除此环境"; d.textContent = "×";
-    d.addEventListener("click", () => row.remove());
-    row.append(a, b, d); return row;
-  }
-  function renderEnvs(projects) {
-    const box = $("envs"); box.innerHTML = "";
-    const entries = Object.entries(projects || {});
-    (entries.length ? entries : [["dev", ""], ["pro", ""]]).forEach(([e, p]) => box.appendChild(envRow(e, p)));
-    const add = document.createElement("button"); add.type = "button"; add.className = "env-add"; add.textContent = "+ 新增环境";
-    add.addEventListener("click", () => { const r = envRow("", ""); box.insertBefore(r, add); r.querySelector(".env").focus(); });
-    box.appendChild(add);
-  }
-  function collectEnvs() {
-    const out = {};
-    for (const row of $("envs").querySelectorAll(".env-row")) { const e = row.querySelector(".env").value.trim(); if (e) out[e] = row.querySelector(".proj").value.trim(); }
-    return out;
-  }
-
-  // ---- 表单 <-> 账号 ----
-  function fillForm(a) {
-    a = a || seed();
-    $("acct-name").value = a.name || "";
-    $("endpoint").value = a.endpoint || "";
-    $("ak-id").value = a.accessKeyId || "";
-    $("ak-secret").value = a.accessKeySecret || ""; $("ak-secret").type = "password"; $("ak-eye").innerHTML = EYE;
-    renderEnvs(a.projects || {});
-    const logs = a.logs || {};
-    $("logs").value = Object.keys(logs).length ? JSON.stringify(logs, null, 2) : "";
-    $("logs").classList.remove("bad");
-    status(""); showStores([]);
-  }
-  function parseLogs() {
-    const raw = $("logs").value.trim();
-    if (!raw) return { ok: true, logs: {} };
-    try { const o = JSON.parse(raw); if (typeof o !== "object" || Array.isArray(o)) return { ok: false, error: "最外层必须是对象 { 项目: {...} }" }; return { ok: true, logs: o }; }
-    catch (e) { return { ok: false, error: "JSON 格式错误：" + (e && e.message ? e.message : e) }; }
-  }
-  function collectForm() {
-    const r = parseLogs();
-    return { name: $("acct-name").value.trim(), endpoint: $("endpoint").value.trim(), accessKeyId: $("ak-id").value.trim(),
-      accessKeySecret: $("ak-secret").value.trim(), projects: collectEnvs(), logs: r.ok ? r.logs : (accounts[editing] && accounts[editing].logs) || {} };
-  }
-  function saveEditingIntoState() { if (editing >= 0) accounts[editing] = collectForm(); }
-  function persist() { vscode.postMessage({ type: "slsSave", accounts }); }
-
-  function loadAccounts(list) {
-    accounts = (list && list.length ? list : [seed()]).map((a) => Object.assign(seed(), a));
-    if (editing >= 0 && editing < accounts.length) { fillForm(accounts[editing]); } else { showList(); }
-  }
-
-  // ---- 事件 ----
-  $("add").addEventListener("click", () => { accounts.push(seed()); showDetail(accounts.length - 1); $("acct-name").focus(); });
-  $("back").addEventListener("click", () => { saveEditingIntoState(); showList(); });
-  $("del-detail").addEventListener("click", () => { if (accounts.length <= 1) { accounts = [seed()]; } else { accounts.splice(editing, 1); } persist(); showList(); });
-  $("acct-name").addEventListener("input", () => { $("detail-title").textContent = $("acct-name").value ? ("编辑 · " + $("acct-name").value) : "新账号"; });
-  $("ak-eye").addEventListener("click", () => { const el = $("ak-secret"); const show = el.type === "password"; el.type = show ? "text" : "password"; $("ak-eye").innerHTML = show ? EYE_OFF : EYE; });
-  $("gen").addEventListener("click", () => { vscode.postMessage({ type: "slsGenerate" }); status("已在聊天里预填生成指令，回车即可让 Claude 扫描工作区并写入映射；写完这里会自动刷新。", "wait"); });
-  $("tpl").addEventListener("click", () => {
-    if (!lastStores.length) { status("请先“测试连接”，拉到实际 logstore 后再生成模板", "wait"); return; }
-    const cur = parseLogs(); const base = cur.ok ? cur.logs : {};
-    lastStores.forEach((sname) => {
-      const low = sname.toLowerCase(); let kind = /error|err|exception|异常|warn/.test(low) ? "error" : /info|stdout|std/.test(low) ? "info" : null;
-      let app = sname.replace(/[-_](info|error|err|warn|stdout|std)$/i, "");
-      if (!base[app]) base[app] = {}; if (kind) base[app][kind] = sname; else { base[app].info = base[app].info || sname; base[app].error = base[app].error || sname; }
-    });
-    $("logs").value = JSON.stringify(base, null, 2); $("logs").classList.remove("bad");
-    status("已按 logstore 名生成映射模板，请核对 info/error 是否对应正确", "ok");
-  });
-  $("test").addEventListener("click", () => { setBusy(true); status("正在测试连接…（首次会自动安装查询引擎，稍等十几秒）", "wait"); vscode.postMessage({ type: "slsTest", config: collectForm() }); });
-  $("save").addEventListener("click", () => {
-    const r = parseLogs();
-    if (!r.ok) { $("logs").classList.add("bad"); status(r.error, "err"); return; }
-    $("logs").classList.remove("bad"); saveEditingIntoState(); setBusy(true); status("正在保存…", "wait"); persist();
-  });
-
-  function status(text, kind) { const el = $("status"); el.textContent = text || ""; el.className = "status" + (text ? "" : " hidden") + (kind ? " " + kind : ""); }
-  function setBusy(b) { $("test").disabled = b; $("save").disabled = b; }
-  function showStores(stores) { $("imp").textContent = (stores && stores.length) ? ("共 " + stores.length + " 个 logstore：" + stores.join("、")) : ""; }
-
-  window.addEventListener("message", (ev) => {
-    const m = ev.data; if (!m) return;
-    if (m.kind === "sls_config" || m.kind === "sls_open") { loadAccounts(m.accounts); }
-    else if (m.kind === "sls_result") { setBusy(false); status(m.message, m.ok ? "ok" : "err"); lastStores = (m.ok && m.action === "test" && m.stores) ? m.stores : []; showStores(lastStores); if (m.ok && m.action === "save" && editing >= 0) showList(); }
-  });
-  vscode.postMessage({ type: "slsLoad" });
-</script>
-</body>
-</html>`;
-  }
 
   /** 非敏感配置存 globalState，AppSecret 存 SecretStorage（加密，不落明文）。 */
   private qqStored(): Omit<QQConfig, "appSecret"> {
@@ -3852,7 +3404,7 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
   private async ensureQQProcess(): Promise<ClaudeProcess | undefined> {
     if (this.qqProc && !this.qqProc.isExited) return this.qqProc;
     const stored = this.context.globalState.get<string>(ChatViewProvider.QQ_SESSION_KEY);
-    const resume = stored && this.store.findFile(stored) ? stored : undefined;
+    const resume = stored && this.localStore.findFile(stored) ? stored : undefined;
     const sid = resume ?? randomUUID();
     this.qqSessionId = sid;
     const proc = new ClaudeProcess(
@@ -4039,7 +3591,7 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
     // 放在最前面，任何 early-return 都不会漏掉刷新。
     if (ctx.lastEventAt !== undefined) ctx.lastEventAt = Date.now();
     ctx.lastEmitAt = Date.now(); // 无条件版（LRU 淘汰的"最近有动静"兜底）
-    if (e.kind === "tool_input" && (FILE_TOOLS.has(e.name) || e.name === "Bash")) {
+    if (!this.remote && e.kind === "tool_input" && (FILE_TOOLS.has(e.name) || e.name === "Bash")) {
       if (this.config().get<boolean>("snapshotFilesForRestore", true)) {
         if (e.name === "Bash") {
           // auto 模式下模型用 sed/重定向改文件——从命令里抽出目标路径，执行前快照
@@ -4234,6 +3786,48 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
     }
   }
 
+  private loadWeeklyUsage(file: string): UsageUpdate | undefined {
+    try {
+      const { weekPct, weekResetAt } = JSON.parse(fs.readFileSync(file, "utf8")) as Partial<WeeklyUsageSnapshot>;
+      if (typeof weekPct !== "number" || !Number.isFinite(weekPct) || weekPct < 0) return undefined;
+      if (typeof weekResetAt !== "number" || !Number.isFinite(weekResetAt) || weekResetAt <= Date.now()) return undefined;
+      return { kind: "usage", weekPct, weekResetAt, weekReset: formatUsageReset(weekResetAt) };
+    } catch {
+      return undefined;
+    }
+  }
+
+  private saveWeeklyUsage(file: string, snapshot: WeeklyUsageSnapshot): void {
+    const tmp = `${file}.${process.pid}.tmp`;
+    try {
+      fs.mkdirSync(path.dirname(file), { recursive: true });
+      fs.writeFileSync(tmp, JSON.stringify(snapshot), { mode: 0o600 });
+      fs.renameSync(tmp, file);
+    } catch (error) {
+      try { fs.rmSync(tmp, { force: true }); } catch { /* keep the prior snapshot */ }
+      this.output.appendLine(`[usage cache] ${String(error)}`);
+    }
+  }
+
+  private publishUsage(usage: UsageUpdate): void {
+    const previous = this.lastUsage;
+    this.lastUsage = usage;
+    const { weekPct, weekResetAt } = usage;
+    if (this.weeklyUsageFile && weekPct !== undefined && weekResetAt !== undefined && weekResetAt > Date.now()
+      && (previous?.weekPct !== weekPct || previous.weekResetAt !== weekResetAt)) {
+      this.saveWeeklyUsage(this.weeklyUsageFile, { weekPct, weekResetAt });
+    }
+    for (const ctx of this.sessions) this.post(ctx, usage);
+  }
+
+  private updateWeeklyUsage(weekPct: number, resetsAt: number): void {
+    const weekResetAt = resetsAt * 1000;
+    const previous = this.lastUsage;
+    if (weekResetAt <= Date.now() || (previous?.weekResetAt ?? 0) > weekResetAt) return;
+    if (previous?.weekPct === weekPct && previous.weekResetAt === weekResetAt) return;
+    this.publishUsage({ ...previous, kind: "usage", weekPct, weekResetAt, weekReset: formatUsageReset(weekResetAt) });
+  }
+
   /**
    * Query the Claude subscription usage (5h session + weekly + per-model weekly)
    * by running the CLI's `/usage` slash command headlessly and parsing its text.
@@ -4242,8 +3836,12 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
    * Throttled so it doesn't itself burn quota on every turn.
    */
   private fetchUsage(force = false): void {
-    if (this.usageInFlight) return;
     const now = Date.now();
+    const usage = this.lastUsage;
+    if (usage?.weekResetAt !== undefined && usage.weekResetAt <= now) {
+      this.publishUsage({ ...usage, weekPct: undefined, weekReset: undefined, weekResetAt: undefined });
+    }
+    if (this.usageInFlight) return;
     if (!force && now - this.lastUsageAt < 90_000) return; // at most ~once / 90s
     this.usageInFlight = true;
     this.lastUsageAt = now;
@@ -4278,10 +3876,12 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
       if (fromReport?.sessionResetAt) sessionResetAt = fromReport.sessionResetAt;
       if (parsed) {
         this.usageFails = 0;
-        // Remember it so newly-opened tabs can show it immediately, and push it
-        // to every open chat tab (not just the focused one).
-        this.lastUsage = { kind: "usage", ...parsed, sessionResetAt };
-        for (const ctx of this.sessions) this.post(ctx, this.lastUsage);
+        const previous = this.lastUsage;
+        const keepWeek = parsed.weekPct === undefined && (previous?.weekResetAt ?? 0) > Date.now();
+        this.publishUsage({
+          kind: "usage", ...parsed, sessionResetAt,
+          ...(keepWeek ? { weekPct: previous?.weekPct, weekReset: previous?.weekReset, weekResetAt: previous?.weekResetAt } : {}),
+        });
       } else {
         // Transient failure — don't let the throttle block retries for 90s.
         // 但 API-key 账号的 /usage 永远解析不出百分比：连续失败几次后就恢复
@@ -4291,10 +3891,16 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
       }
     };
 
+    const args = ["-p", "--no-session-persistence", "--input-format", "stream-json", "--output-format", "stream-json", "--verbose"];
+    const input = JSON.stringify({ type: "user", message: { role: "user", content: [{ type: "text", text: "/usage" }] } }) + "\n";
+    if (this.remote) {
+      void this.remote.exec([this.remote.cli, ...args], input).then(finish, () => finish(""));
+      return;
+    }
     try {
       const proc = spawn(
         this.config().get<string>("claudePath", "claude"),
-        ["-p", "--no-session-persistence", "--input-format", "stream-json", "--output-format", "stream-json", "--verbose"],
+        args,
         { cwd: this.cwd(), env: process.env, stdio: ["pipe", "pipe", "ignore"] },
       );
       const kill = setTimeout(() => {
@@ -4310,7 +3916,7 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
         // Collect the assistant text as it arrives; the `result` event repeats it.
       });
       proc.on("close", () => { clearTimeout(kill); finish(out); });
-      proc.stdin.write(JSON.stringify({ type: "user", message: { role: "user", content: [{ type: "text", text: "/usage" }] } }) + "\n");
+      proc.stdin.write(input);
       proc.stdin.end();
     } catch {
       finish("");
@@ -4341,7 +3947,7 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
     ctx.blank = false;
     ctx.sessionId = id;
     ctx.checkpoints.setSession(id);
-    void this.context.workspaceState.update(LAST_SESSION_KEY, id);
+    void this.context.workspaceState.update(this.lastSessionKey, id);
     if (!resumed || isNew) {
       // Newly created — refresh the session list lazily.
       this.refreshSessions();
@@ -4403,7 +4009,8 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
         void this.context.globalState.update(ChatViewProvider.QQ_SESSION_KEY, undefined);
       }
       if (waits.length) await Promise.all(waits);
-      this.store.delete(id);
+      if (this.remote) await this.remote.delete(id);
+      else this.store.delete(id);
       // Also drop its persisted checkpoint snapshots — otherwise globalStorage
       // keeps full pre-edit file contents of deleted sessions forever.
       CheckpointManager.deleteFor(this.storageDir(), id);
@@ -4417,6 +4024,7 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
    *  常驻着同一会话的、官方插件的）可能在 unlink 之后 flush 缓冲，把 jsonl 又写回
    *  来——列表里就"删不掉"。删完在 4s/12s 各复查一次，复活就再删。 */
   private sweepResurrected(ids: string[]): void {
+    if (this.remote) return;
     for (const delay of [4_000, 12_000]) {
       setTimeout(() => {
         let revived = 0;
@@ -4437,13 +4045,27 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
   /** Set (or clear, when blank) a user-defined title. Persisted as a
    *  `custom-title` entry in the transcript — the same mechanism the official
    *  Claude UI uses, so renames stay in sync both ways. */
-  private renameSession(sessionId: string, title: string): void {
+  private async renameSession(sessionId: string, title: string): Promise<void> {
     const clean = (title || "").trim().slice(0, 80);
-    if (!this.store.setCustomTitle(sessionId, clean)) {
-      vscode.window.showWarningMessage("重命名失败：找不到该会话的记录文件。");
-      return;
+    const previous = this.sessionRenames.get(sessionId);
+    const renaming = (async () => {
+      await previous?.catch(() => undefined);
+      const ctx = [...this.sessions].find((session) => session.sessionId === sessionId) ?? this.detached.get(sessionId);
+      await ctx?.proc?.prepareSessionRename(sessionId, clean);
+      if (this.remote) await this.remote.rename(sessionId, clean);
+      else if (!this.store.setCustomTitle(sessionId, clean)) throw new Error("找不到该会话的记录文件。");
+      this.publishSessions();
+    })();
+    this.sessionRenames.set(sessionId, renaming);
+    try {
+      await renaming;
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error);
+      this.output.appendLine(`[rename session] ${message}`);
+      void vscode.window.showWarningMessage(`重命名未完成。${message}`);
+    } finally {
+      if (this.sessionRenames.get(sessionId) === renaming) this.sessionRenames.delete(sessionId);
     }
-    this.refreshSessions();
   }
 
   /** Post the context-usage gauge value for a loaded session (from its transcript). */
@@ -4574,6 +4196,7 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
    *  就全工作区按文件名搜（回复里常见 `bridge.js:282` 这种裸文件名——以前直接拼
    *  接找不到，点击就"没反应"）。多个候选且无法判定时弹选择器（interactive）。 */
   private async resolveWorkspaceFile(p: string, interactive: boolean): Promise<string | undefined> {
+    if (this.remote) return (await this.remote.resolve([p]))[p] ?? undefined;
     const direct = path.isAbsolute(p)
       ? [p]
       : [path.join(this.cwd(), p), ...this.workspaceDirs().map((d) => path.join(d, p))];
@@ -4686,7 +4309,7 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
       // 慢的时候要能查出来是"找文件"慢还是"开编辑器"慢。
       const resolveMs = Date.now() - t0;
       if (abs !== p || resolveMs > 300) this.output.appendLine(`[openFile] ${p} → ${abs} (解析 ${resolveMs}ms)`);
-      const doc = await vscode.workspace.openTextDocument(abs);
+      const doc = await vscode.workspace.openTextDocument(this.workspaceFileUri(abs));
       const editor = await vscode.window.showTextDocument(doc, { viewColumn: this.codeColumn(ctx), preview: false });
       if (line && line > 0) {
         const start = new vscode.Position(line - 1, 0);
@@ -4698,6 +4321,10 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
     } catch (err) {
       vscode.window.showErrorMessage(`无法打开文件: ${p}`);
     }
+  }
+
+  private workspaceFileUri(absPath: string): vscode.Uri {
+    return this.remote ? vscode.Uri.from({ scheme: REMOTE_FILE_SCHEME, authority: this.remote.machine, path: absPath }) : vscode.Uri.file(absPath);
   }
 
   /** Jump to a code symbol's definition (class / method / enum …) by name.
@@ -4975,7 +4602,8 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
   }
 
   private storageDir(): string {
-    return this.context.globalStorageUri.fsPath;
+    const root = this.context.globalStorageUri.fsPath;
+    return this.remote ? path.join(root, "remote", this.remote.storageKey) : root;
   }
 
   dispose(): void {
@@ -4999,6 +4627,7 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
     this.sessions.clear();
     this.detached.clear();
     this.terminal?.dispose();
+    this.remote?.dispose();
   }
 
   // -- Webview HTML --------------------------------------------------------
@@ -5115,7 +4744,7 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
     const PENCIL = ${JSON.stringify(PENCIL)};
     const PIN = ${JSON.stringify(PIN)};
     const EYE = ${JSON.stringify(EYE)}, EYE_OFF = ${JSON.stringify(EYE_OFF)};
-    let sessions = [], activeId = null, runningIds = new Set(), multi = false;
+    let sessions = [], activeId = null, runningIds = new Set(), multi = false, editingTitle = false;
     const sel = new Set();
     const $ = (id) => document.getElementById(id);
 
@@ -5155,6 +4784,7 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
     }
 
     function render() {
+      if (editingTitle) return;
       const list = $("list");
       if (!sessions.length) { list.innerHTML = '<div class="empty">暂无会话</div>'; return; }
       list.innerHTML = "";
@@ -5180,22 +4810,27 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
     function confirmDel(ids) { if (ids.length) vscode.postMessage({ type: "deleteSessions", sessionIds: ids }); }
 
     function rename(id) {
+      if (editingTitle) return;
       const row = document.querySelector('.row[data-id="' + (window.CSS && CSS.escape ? CSS.escape(id) : id) + '"]');
       if (!row) return;
       const t = row.querySelector(".t");
       const cur = (sessions.find((s) => s.id === id) || {}).title || "";
       const input = document.createElement("input");
       input.className = "rename"; input.value = cur;
+      editingTitle = true;
       t.replaceWith(input); input.focus(); input.select();
       let done = false;
       const commit = (save) => {
         if (done) return; done = true;
-        if (save) vscode.postMessage({ type: "renameSession", sessionId: id, title: input.value.trim() });
+        editingTitle = false;
+        const title = input.value.trim();
+        if (save && title !== cur) vscode.postMessage({ type: "renameSession", sessionId: id, title });
         render();
       };
       input.addEventListener("click", (e) => e.stopPropagation());
       input.addEventListener("keydown", (e) => {
         e.stopPropagation();
+        if (e.isComposing || e.keyCode === 229) return;
         if (e.key === "Enter") { e.preventDefault(); commit(true); }
         else if (e.key === "Escape") { e.preventDefault(); commit(false); }
       });
@@ -5304,10 +4939,10 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
         <div class="composer-bottom">
           <div class="composer-tools">
             <button id="btn-attach-file" class="composer-btn" title="附加文件/目录到会话">${ICONS.attach}</button>
+            ${this.canSyncFolders ? `<button id="btn-sync-folders" class="composer-pick folder-sync-btn" aria-label="从远端同步到本机" title="从远端 Mac 单向拉取 project 和 lwj 到本机"><span class="pick-emoji" aria-hidden="true">${ICONS.update}</span><span class="pick-label">双机同步</span></button>` : ""}
             <span class="composer-sep"></span>
             <button id="model-trigger" class="composer-pick" title="选择模型"><span class="pick-emoji">${ICONS.model}</span><span id="model-label" class="pick-label">默认模型</span><span class="pick-caret">${ICONS.chevron}</span></button>
             <button id="mode-trigger" class="composer-pick" title="选择模式"><span id="mode-icon" class="pick-emoji"></span><span id="mode-label" class="pick-label"></span><span class="pick-caret">${ICONS.chevron}</span></button>
-            <button id="sls-toggle-btn" class="composer-pick sls-toggle-btn hidden" title="打开后，本条消息会带上 SLS 日志工具用法，Claude 可直接查后端日志"><span class="pick-emoji sls-ico">${ICONS.sls}</span><span class="pick-label">SLS日志</span></button>
             <span class="composer-state">
               <span id="ctx-gauge" class="ctx-gauge hidden" title="上下文使用量"><span class="cg-ring"><span class="cg-pct"></span></span></span>
               <button id="usage-pill" class="usage-pill hidden" title="Claude 订阅用量 · 点击查看详情"></button>
@@ -5334,6 +4969,9 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
   }
 }
 
+type UsageUpdate = Extract<ToWebview, { kind: "usage" }> & { weekResetAt?: number };
+type WeeklyUsageSnapshot = { weekPct: number; weekResetAt: number };
+
 /** SDK 0.3.27x 的 usage_report 里我们用到的部分（类型未导出，本地照抄最小形状）。 */
 interface UsageReportLike {
   rate_limits?: {
@@ -5341,31 +4979,30 @@ interface UsageReportLike {
   } | null;
 }
 
-/** 把服务端结构化用量映射成现有 usage 事件的字段。reset 文案生成成 CLI 那种
- *  "Sep 16 at 3:50pm"，webview 里 parseResetParts 原样能吃，界面零改动。 */
-function usageFromReport(r?: UsageReportLike): (ReturnType<typeof parseUsage> & { sessionResetAt?: number }) | undefined {
+/** Match the CLI reset format consumed by the webview. */
+function formatUsageReset(timestamp: number): string | undefined {
+  const date = new Date(timestamp);
+  if (Number.isNaN(date.getTime())) return undefined;
+  const MON = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
+  const hour = date.getHours();
+  return `${MON[date.getMonth()]} ${date.getDate()} at ${hour % 12 || 12}:${String(date.getMinutes()).padStart(2, "0")}${hour < 12 ? "am" : "pm"}`;
+}
+
+function usageFromReport(r?: UsageReportLike): Omit<UsageUpdate, "kind"> | undefined {
   const rows = r?.rate_limits?.limits;
   if (!rows?.length) return undefined;
-  const MON = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
-  const prose = (iso: string | null): string | undefined => {
-    if (!iso) return undefined;
-    const d = new Date(iso);
-    if (isNaN(d.getTime())) return undefined;
-    const h = d.getHours();
-    const h12 = h % 12 === 0 ? 12 : h % 12;
-    return `${MON[d.getMonth()]} ${d.getDate()} at ${h12}:${String(d.getMinutes()).padStart(2, "0")}${h < 12 ? "am" : "pm"}`;
-  };
-  const out: ReturnType<typeof usageFromReport> = {};
+  const out: Omit<UsageUpdate, "kind"> = {};
   for (const row of rows) {
     const pct = Math.round(row.percent);
+    const resetsAt = Date.parse(row.resets_at ?? "");
     if (row.kind === "session") {
       out.sessionPct = pct;
-      out.sessionReset = prose(row.resets_at);
-      const t = row.resets_at ? Date.parse(row.resets_at) : NaN;
-      if (!isNaN(t)) out.sessionResetAt = t;
+      out.sessionReset = formatUsageReset(resetsAt);
+      if (!Number.isNaN(resetsAt)) out.sessionResetAt = resetsAt;
     } else if (row.kind === "weekly_all") {
       out.weekPct = pct;
-      out.weekReset = prose(row.resets_at);
+      out.weekReset = formatUsageReset(resetsAt);
+      if (!Number.isNaN(resetsAt)) out.weekResetAt = resetsAt;
     } else if (row.kind === "weekly_scoped" && out.weekModelPct === undefined) {
       out.weekModelPct = pct;
       out.weekModelName = row.scope?.model?.display_name;

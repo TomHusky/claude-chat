@@ -77,7 +77,10 @@ export function activate(context: vscode.ExtensionContext): void {
     // 手动检查：只点亮侧边栏横幅（不直接弹安装确认），但保留结果反馈。
     // 真正的"下载并安装"确认统一由点击横幅触发，避免同时冒出两个入口。
     vscode.commands.registerCommand("claude-chat.checkUpdate", () => provider.checkForUpdate(true, false)),
-    vscode.commands.registerCommand("claude-chat.slsConfig", () => provider.showSlsConfig()),
+    vscode.commands.registerCommand("claude-chat.remoteConfig", () => vscode.commands.executeCommand("workbench.action.openGlobalSettings", {
+      query: "@id:claudeChat.remoteClaudeMachine,claudeChat.remoteClaudeCwd,claudeChat.remoteClaudePath,claudeChat.herdrCorePath",
+      jsonEditor: false,
+    })),
     vscode.commands.registerCommand("claude-chat.qqConfig", () => provider.showQQConfig()),
     vscode.commands.registerCommand("claude-chat.notifyConfig", () => provider.showNotifyConfig()),
     vscode.commands.registerCommand("claude-chat.openLogs", () => {

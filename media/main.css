@@ -95,6 +95,8 @@ html, body {
 body ::-webkit-scrollbar-thumb { border-radius: 0; }
 
 #app {
+  --messages-top-inset: 10px;
+  --question-bar-height: 36px;
   display: flex;
   flex-direction: column;
   height: 100vh;
@@ -133,8 +135,9 @@ body ::-webkit-scrollbar-thumb { border-radius: 0; }
   flex: 1;
   overflow-y: auto;
   overflow-x: hidden;
-  /* 20px of breathing room below the editor tab (the toolbar was removed) */
-  padding: 20px var(--pad-msgs) 120px;
+  /* Keep the initial 20px spacing and leave a clear strip above the scroll area. */
+  margin-top: var(--messages-top-inset);
+  padding: calc(20px - var(--messages-top-inset)) var(--pad-msgs) 120px;
   display: flex;
   flex-direction: column;
   align-items: center;
@@ -152,10 +155,10 @@ body ::-webkit-scrollbar-thumb { border-radius: 0; }
    the host's (VS Code Modern UI) rounded webview corners never clip it. */
 .question-bar {
   position: absolute;
-  top: 0; left: var(--pad-msgs); right: var(--pad-msgs);
+  top: var(--messages-top-inset); left: var(--pad-msgs); right: var(--pad-msgs);
   z-index: 4; /* 在消息之上、抽屉遮罩(5)之下 */
   display: flex; align-items: center; gap: 8px;
-  height: 36px; box-sizing: border-box; /* 固定高度：带图片的消息不再把栏撑高 */
+  height: var(--question-bar-height); box-sizing: border-box; /* 固定高度：带图片的消息不再把栏撑高 */
   padding: 0 8px 0 14px;
   overflow: hidden;
   font-size: 12px;
@@ -219,7 +222,8 @@ body.vscode-dark .question-bar, body.vscode-high-contrast .question-bar { color:
 .msgnav.hidden { display: none; }
 /* the dropdown (对齐原型 2a navStyle) */
 .msgnav {
-  position: absolute; top: 38px; right: var(--pad-msgs); z-index: 5;
+  position: absolute; top: calc(var(--messages-top-inset) + var(--question-bar-height) + 6px);
+  right: var(--pad-msgs); z-index: 5;
   width: min(244px, calc(100% - 2 * var(--pad-msgs)));
   max-height: min(60vh, 360px); display: flex; flex-direction: column;
   background: var(--vscode-menu-background, var(--raised-bg));
@@ -312,7 +316,7 @@ body.vscode-dark .question-bar, body.vscode-high-contrast .question-bar { color:
 
 /* Reply actions. Pulled out of the timeline column (the rail is 22px + 8px gap)
    so they hang off the message, not off the last tool step. */
-.msg-actions { margin: 6px 0 0 -18px; display: flex; align-items: center; gap: 4px; }
+.msg-actions { margin: 6px 0 0 -18px; display: flex; flex-wrap: wrap; align-items: center; gap: 4px; }
 .msg-act {
   display: inline-flex; align-items: center; gap: 6px;
   height: 26px; padding: 0 10px 0 8px; border: none; cursor: pointer;
@@ -325,6 +329,10 @@ body.vscode-dark .question-bar, body.vscode-high-contrast .question-bar { color:
 .msg-act:hover { background: var(--vscode-toolbar-hoverBackground, rgba(128,128,128,.16)); color: var(--vscode-foreground); }
 .msg-act.done { color: #3a9d5d; }
 .msg-act svg { width: 14px; height: 14px; display: block; flex: 0 0 auto; }
+.msg-duration { margin-left: 6px; color: var(--vscode-descriptionForeground); font-size: 11.5px; white-space: nowrap; }
+body.vscode-dark .msg-duration {
+  opacity: .82;
+}
 /* 「重新生成」只对最新一条 AI 回复开放：其后还有任何消息的回复即隐藏此按钮，
    避免点旧回复连带砍掉后面的对话。「复制」仍保留在每条回复上。 */
 .msg.assistant:has(~ .msg) .msg-act.regen { display: none; }
@@ -426,13 +434,6 @@ body.vscode-dark .question-bar, body.vscode-high-contrast .question-bar { color:
   color: var(--vscode-badge-foreground);
   padding: 1px 6px; border-radius: 4px;
 }
-.ctx-chip.sls-chip {
-  display: inline-flex; align-items: center; gap: 4px;
-  background: rgba(255,255,255,.16);
-  color: var(--vscode-button-foreground, #fff);
-  border: 1px solid rgba(255,255,255,.28);
-}
-.ctx-chip.sls-chip svg { width: 11px; height: 11px; opacity: .95; }
 
 /* ---- Images (in messages) + lightbox ---- */
 .msg-images { display: flex; flex-wrap: wrap; gap: 6px; margin-bottom: 6px; }
@@ -1412,17 +1413,15 @@ body.vscode-high-contrast .askq-card .tool-name { color: #c586c0; } /* 1b hue; 6
 .composer-pick:hover { background: var(--vscode-toolbar-hoverBackground, rgba(128,128,128,.18)); border-color: var(--vscode-focusBorder); }
 .composer-pick .pick-emoji { display: inline-flex; align-items: center; opacity: .75; }
 .composer-pick .pick-emoji svg { width: 13px; height: 13px; display: block; }
+.folder-sync-btn:disabled { cursor: default; opacity: .65; }
+@media (prefers-reduced-motion: no-preference) {
+  .folder-sync-btn[aria-busy="true"] .pick-emoji { animation: cg-spin 1s linear infinite; }
+}
 .composer-pick .pick-caret { display: inline-flex; align-items: center; opacity: .55; }
 .composer-pick .pick-caret svg { width: 11px; height: 11px; display: block; }
 /* a hairline between "attach" and the state pickers */
 .composer-sep { flex: 0 0 auto; width: 1px; height: 16px; margin: 0 3px; background: var(--vscode-panel-border, rgba(128,128,128,.3)); }
 #model-label, #mode-label { white-space: nowrap; }
-
-/* SLS 日志开关（输入框底部，仅配置了 SLS 时显示） */
-/* Ghost by default (border only) — it's an optional toggle, not a filled control */
-.sls-toggle-btn { display: inline-flex; align-items: center; gap: 6px; padding: 0 10px 0 8px; background: transparent; }
-.sls-toggle-btn.on { color: var(--vscode-button-foreground, #fff); background: var(--vscode-button-background); border-color: var(--vscode-button-background); }
-.sls-toggle-btn.on:hover { background: var(--vscode-button-hoverBackground, var(--vscode-button-background)); }
 
 .pick-backdrop { position: fixed; inset: 0; z-index: 40; }
 .pick-backdrop.hidden, .pick-menu.hidden { display: none; }

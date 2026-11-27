@@ -32,16 +32,8 @@ export const ICONS: Record<string, string> = {
   fork: _s('<circle cx="4.5" cy="3.9" r="1.7"/><circle cx="11.5" cy="3.9" r="1.7"/><circle cx="8" cy="12.1" r="1.7"/><path d="M4.5 5.6v.3a2.7 2.7 0 0 0 2.7 2.7h1.6a2.7 2.7 0 0 0 2.7-2.7v-.3"/><path d="M8 8.6v1.8"/>'),
   // four-point sparkle — the model picker's glyph
   model: _s('<path d="M8 2.2 9.5 6.5 13.8 8 9.5 9.5 8 13.8 6.5 9.5 2.2 8 6.5 6.5z"/>'),
-  // database cylinder + status dot (bottom-right) — the SLS-logs toggle
-  sls: _s(
-    '<ellipse cx="7" cy="4.2" rx="4.4" ry="1.8"/><path d="M2.6 4.2v6.4c0 1 1.97 1.8 4.4 1.8.55 0 1.08-.04 1.57-.12"/><path d="M2.6 7.4c0 1 1.97 1.8 4.4 1.8s4.4-.8 4.4-1.8"/><path d="M11.4 4.2v3.3"/><circle cx="12.3" cy="12.3" r="2" fill="currentColor" stroke="none"/>',
-  ),
 };
 
-/** SLS 连接配置。持久化在 `~/sls-tools/config.json`，供 `sls` CLI 与本面板共用。
- *  projects 是「环境名 -> SLS Project」的映射，可自由增删环境（默认种子 dev/pro）；
- *  logs 把每个业务项目映射到 info/error 两个 logstore（各环境共用同一份映射，环境只切
- *  Project）。 */
 /** QQ 开放平台机器人配置。AppSecret 不走这里持久化（存 VS Code SecretStorage），
  *  但表单读写时会经过它；回填到界面时 secret 用占位符表示"已保存"。 */
 export interface QQConfig {
@@ -51,16 +43,6 @@ export interface QQConfig {
   allowed: string;
   sandbox: boolean;
   enabled: boolean;
-}
-
-export interface SlsConfig {
-  /** 账号显示名（多账号时用于区分与 --account 路由；单账号可空）。 */
-  name?: string;
-  endpoint: string;
-  accessKeyId: string;
-  accessKeySecret: string;
-  projects: Record<string, string>;
-  logs: Record<string, { info?: string; error?: string }>;
 }
 
 // ---- Extension host -> webview --------------------------------------------
@@ -127,16 +109,12 @@ export type ToWebview =
   // A restore point was created for the turn just sent (live).
   | { kind: "checkpoint_marker"; checkpointId: string; userText: string }
   /** modEnterToSend：Cmd/Ctrl+Enter 发送、Enter 换行（默认 Enter 发送）。 */
-  | { kind: "config"; permissionMode: string; model: string; effort: string; slsConfigured?: boolean; modEnterToSend?: boolean }
+  | { kind: "config"; permissionMode: string; model: string; effort: string; modEnterToSend?: boolean }
   | { kind: "context_added"; label: string; text: string }
   | { kind: "active_file"; path: string | null }
   | { kind: "attach_files"; paths: string[] }
+  | { kind: "folder_sync"; running: boolean }
   | { kind: "changed_files"; files: ChangedFile[]; totalAdded: number; totalRemoved: number }
-  // ---- SLS 日志配置面板 ----
-  /** 打开配置抽屉并回填当前配置；enginePresent 表示查询引擎(venv)是否已就绪。 */
-  | { kind: "sls_open"; accounts: SlsConfig[]; enginePresent: boolean }
-  /** slsLoad 的应答，仅回填表单不弹开抽屉。 */
-  | { kind: "sls_config"; accounts: SlsConfig[]; enginePresent: boolean }
   | { kind: "qq_config"; config: QQConfig; hasSecret: boolean }
   // ---- 推送通知配置面板 ----
   | { kind: "notify_config"; webhook: string; minSec: number }
@@ -144,11 +122,7 @@ export type ToWebview =
   | { kind: "qq_state"; state: "connecting" | "online" | "offline"; detail?: string }
   | { kind: "qq_result"; ok: boolean; message: string }
   /** 配对模式下捕获到的发信人 openid —— 界面提供"填入白名单"一键操作。 */
-  | { kind: "qq_pairing"; openId: string }
-  /** 测试连接/保存的结果反馈。stores 为拉取到的 logstore 列表（成功时）。 */
-  | { kind: "sls_result"; action: "test" | "save"; ok: boolean; message: string; stores?: string[] }
-  /** 把一段文本预填进聊天输入框（供“让 Claude 生成映射”一键塞入 prompt）。 */
-  | { kind: "prefill"; text: string };
+  | { kind: "qq_pairing"; openId: string };
 
 export interface ChangedFile {
   path: string; // absolute
@@ -201,17 +175,11 @@ export function contextWindowFor(model?: string, used = 0): number {
 export const CTX_OPEN = "<user-attached-context>";
 export const CTX_CLOSE = "</user-attached-context>";
 
-/** Sentinels wrapping the SLS log-tool usage snippet injected when the composer's
- *  「SLS日志」toggle is on. Stripped from the displayed text on reload; surfaced
- *  only as a small chip on the user message. */
-export const SLS_CTX_OPEN = "<sls-log-context>";
-export const SLS_CTX_CLOSE = "</sls-log-context>";
-
-/** A persisted/rehydratable timeline item (used when reloading a session). */
 export type TimelineItem =
-  | { type: "user"; text: string; context?: string; images?: string[]; files?: string[]; sls?: boolean }
+  | { type: "user"; text: string; context?: string; images?: string[]; files?: string[] }
   | { type: "image"; src: string } // standalone image (assistant/tool), data: URI
   | { type: "assistant_text"; text: string }
+  | { type: "turn_duration"; durationMs: number }
   /** secs：思考耗时（由相邻 transcript 记录的 timestamp 差估算，可能缺失）。 */
   | { type: "thinking"; text: string; secs?: number }
   | {
@@ -235,7 +203,7 @@ export type FromWebview =
    *  否则（手动「检查更新」/自动轮询）只点亮横幅，不打断。 */
   | { type: "checkUpdate"; fromBanner?: boolean }
   | { type: "refreshUsage" }
-  | { type: "send"; text: string; context?: string; images?: { mediaType: string; data: string }[]; files?: string[]; sls?: boolean }
+  | { type: "send"; text: string; context?: string; images?: { mediaType: string; data: string }[]; files?: string[] }
   /** 从 OS（Finder 等）拖入工作区外的文件/目录：webview 拿不到绝对路径，只能读出
    *  内容传给宿主，由宿主镜像写盘后再按普通路径附加。rel 含顶层名（如 "dir/a.ts"）。 */
   | { type: "importDropped"; roots: { name: string; isDir: boolean }[]; files: { rel: string; base64: string }[]; skipped?: number }
@@ -244,7 +212,7 @@ export type FromWebview =
   | { type: "compact" }
   /** /clear：丢弃当前会话上下文，在同一个 tab 里开一段全新的会话。
    *  带 text 时清空后立刻把这条消息发进新上下文。 */
-  | { type: "newContext"; text?: string; context?: string; images?: { mediaType: string; data: string }[]; files?: string[]; sls?: boolean }
+  | { type: "newContext"; text?: string; context?: string; images?: { mediaType: string; data: string }[]; files?: string[] }
   | { type: "permission"; requestId: string; behavior: "allow" | "deny"; suggestionId?: string }
   | { type: "answerQuestion"; requestId: string; answers: Record<string, string | string[]> }
   | { type: "listSessions" }
@@ -262,6 +230,7 @@ export type FromWebview =
   | { type: "setEffort"; effort: string }
   | { type: "addContext" }
   | { type: "pickFiles" }
+  | { type: "syncFolders" }
   | { type: "openDiff"; path: string }
   | { type: "acceptFile"; path: string }
   | { type: "revertFile"; path: string }
@@ -273,8 +242,6 @@ export type FromWebview =
   | { type: "runInTerminal"; code: string }
   | { type: "copy"; text: string }
   | { type: "saveImage"; dataUri: string }
-  // ---- SLS 日志配置面板 ----
-  | { type: "slsLoad" }
   /** webview 内部 JS 错误上报——host 记入输出通道（webview 控制台平时看不到）。 */
   | { type: "webviewError"; message: string }
   | { type: "pong"; id: number }
@@ -291,9 +258,4 @@ export type FromWebview =
   | { type: "notifyLoad" }
   | { type: "notifySave"; webhook: string; minSec: number }
   /** 用表单里的（可能未保存的）地址发一条测试消息。 */
-  | { type: "notifyTest"; webhook: string }
-  | { type: "slsSave"; accounts: SlsConfig[] }
-  | { type: "slsTest"; config: SlsConfig }
-  /** 让 Claude 扫描工作区 Spring Boot 配置生成日志映射（预填 prompt 到聊天）。 */
-  | { type: "slsGenerate" }
-  | { type: "openSlsConfig" };
+  | { type: "notifyTest"; webhook: string };

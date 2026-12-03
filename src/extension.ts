@@ -81,7 +81,6 @@ export function activate(context: vscode.ExtensionContext): void {
       query: "@id:claudeChat.remoteClaudeMachine,claudeChat.remoteClaudeCwd,claudeChat.remoteClaudePath,claudeChat.herdrCorePath",
       jsonEditor: false,
     })),
-    vscode.commands.registerCommand("claude-chat.qqConfig", () => provider.showQQConfig()),
     vscode.commands.registerCommand("claude-chat.notifyConfig", () => provider.showNotifyConfig()),
     vscode.commands.registerCommand("claude-chat.openLogs", () => {
       try {

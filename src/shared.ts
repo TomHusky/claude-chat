@@ -34,17 +34,6 @@ export const ICONS: Record<string, string> = {
   model: _s('<path d="M8 2.2 9.5 6.5 13.8 8 9.5 9.5 8 13.8 6.5 9.5 2.2 8 6.5 6.5z"/>'),
 };
 
-/** QQ 开放平台机器人配置。AppSecret 不走这里持久化（存 VS Code SecretStorage），
- *  但表单读写时会经过它；回填到界面时 secret 用占位符表示"已保存"。 */
-export interface QQConfig {
-  appId: string;
-  appSecret: string;
-  /** 白名单 user openid（换行/逗号分隔的原始文本，由宿主解析）。 */
-  allowed: string;
-  sandbox: boolean;
-  enabled: boolean;
-}
-
 // ---- Extension host -> webview --------------------------------------------
 
 export type ToWebview =
@@ -115,14 +104,9 @@ export type ToWebview =
   | { kind: "attach_files"; paths: string[] }
   | { kind: "folder_sync"; running: boolean }
   | { kind: "changed_files"; files: ChangedFile[]; totalAdded: number; totalRemoved: number }
-  | { kind: "qq_config"; config: QQConfig; hasSecret: boolean }
   // ---- 推送通知配置面板 ----
   | { kind: "notify_config"; webhook: string; minSec: number }
-  | { kind: "notify_result"; ok: boolean; message: string }
-  | { kind: "qq_state"; state: "connecting" | "online" | "offline"; detail?: string }
-  | { kind: "qq_result"; ok: boolean; message: string }
-  /** 配对模式下捕获到的发信人 openid —— 界面提供"填入白名单"一键操作。 */
-  | { kind: "qq_pairing"; openId: string };
+  | { kind: "notify_result"; ok: boolean; message: string };
 
 export interface ChangedFile {
   path: string; // absolute
@@ -251,9 +235,6 @@ export type FromWebview =
   | { type: "dismissRateLimit"; limitLabel: string; resetsAt?: number }
   /** 校验符号引用是否真实存在（LSP 工作区索引）。无效的通过 refs_validated 剥掉链接。 */
   | { type: "validateSymbols"; syms: { id: string; name: string }[] }
-  | { type: "qqLoad" }
-  | { type: "qqSave"; config: QQConfig }
-  | { type: "qqToggle"; enabled: boolean }
   // ---- 推送通知配置面板 ----
   | { type: "notifyLoad" }
   | { type: "notifySave"; webhook: string; minSec: number }

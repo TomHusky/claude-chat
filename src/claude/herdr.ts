@@ -247,6 +247,8 @@ emit(b'X', str(code).encode())
 os._exit(0)
 `;
 
+type HerdrProcessOptions = Pick<SpawnOptions, "args" | "signal">;
+
 export class HerdrClaudeProcess extends EventEmitter {
   readonly stdout = new PassThrough();
   readonly stdin: Writable;
@@ -261,7 +263,7 @@ export class HerdrClaudeProcess extends EventEmitter {
   private readonly token = randomUUID();
   private readonly ready: Promise<void>;
 
-  constructor(private readonly connection: HerdrConnection, machine: string, cwd: string, cli: string, options: SpawnOptions, onStderr: (text: string) => void) {
+  constructor(private readonly connection: HerdrConnection, machine: string, cwd: string, cli: string, options: HerdrProcessOptions, onStderr: (text: string) => void) {
     super();
     this.ready = this.start(machine, cwd, cli, options, onStderr);
     void this.ready.catch((error) => this.finish(1, error));
@@ -286,7 +288,7 @@ export class HerdrClaudeProcess extends EventEmitter {
     return true;
   }
 
-  private async start(machine: string, cwd: string, cli: string, options: SpawnOptions, onStderr: (text: string) => void): Promise<void> {
+  private async start(machine: string, cwd: string, cli: string, options: HerdrProcessOptions, onStderr: (text: string) => void): Promise<void> {
     const args = options.args[0] === cli ? options.args.slice(1) : options.args;
     const terminal = await this.connection.request<{ address: string; state: string }>("terminal.run", {
       on: machine, cwd, argv: remoteLoginCommand(["python3", "-u", "-c", RELAY, this.token, cli, ...args]),

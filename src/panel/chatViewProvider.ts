@@ -10,7 +10,7 @@ import { SessionStore } from "../claude/session";
 import { RemoteWorkspace } from "../claude/remoteWorkspace";
 import { resolveHerdrCore } from "../claude/herdr";
 import { CheckpointManager, MAX_SNAPSHOT_BYTES, shortLabel } from "../checkpoints";
-import { ChangedFile, CheckpointSummary, contextWindowFor, CTX_OPEN, CTX_CLOSE, FromWebview, ICONS, SessionSummary, ToWebview } from "../shared";
+import { ChangedFile, CheckpointSummary, contextWindowFor, CTX_OPEN, CTX_CLOSE, FromWebview, ICONS, isSubagentId, SessionSummary, SessionSyncProgress, ToWebview } from "../shared";
 
 const FILE_TOOLS = new Set(["Write", "Edit", "MultiEdit", "NotebookEdit"]);
 
@@ -285,6 +285,7 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
       this.remote = new RemoteWorkspace(
         resolveHerdrCore(config.get("herdrCorePath", "").trim()), machine,
         config.get("remoteClaudeCwd", "").trim(), config.get("remoteClaudePath", "claude").trim() || "claude",
+        context.storageUri?.fsPath ?? context.globalStorageUri.fsPath,
       );
     }
     this.store = this.remote ? new SessionStore(this.remote.cwd, this.remote.mirrorDir) : this.localStore;
@@ -607,14 +608,42 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
 
   /** Broadcast the session list to the sidebar manager,
    *  and set each panel's tab title to its own session's title. */
-  private refreshSessions(): void {
+  private refreshSessions({ showProgress = false } = {}): void {
     if (this.remote) {
-      void this.remote.sync().then(() => this.publishSessions(), (err) => {
+      const onProgress = showProgress ? (progress: SessionSyncProgress) => this.postSessionSync(progress) : undefined;
+      void this.remote.sync(onProgress).then(() => this.publishSessions(), (err) => {
         this.output.appendLine(`[remote sessions] ${String(err)}`);
       });
+      if (showProgress) this.publishSessions();
       return;
     }
     this.publishSessions();
+  }
+
+  private postSessionSync(progress: SessionSyncProgress): void {
+    try {
+      this.view?.webview.postMessage({ kind: "session_sync", progress } satisfies ToWebview);
+    } catch {
+      /* sidebar disposed */
+    }
+  }
+
+  private setActiveContext(ctx?: SessionCtx): void {
+    if (this.activeCtx === ctx) return;
+    this.activeCtx = ctx;
+    this.postActiveSession();
+  }
+
+  private postActiveSession(requestId?: number): void {
+    try {
+      this.view?.webview.postMessage({
+        kind: "active_session",
+        activeId: this.activeCtx?.sessionId,
+        requestId,
+      } satisfies ToWebview);
+    } catch {
+      /* sidebar disposed */
+    }
   }
 
   private publishSessions(): void {
@@ -659,7 +688,7 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
       for (const ctx of this.sessions) {
         if (ctx.sessionId === sessionId) {
           ctx.panel.reveal(ctx.panel.viewColumn, false);
-          this.activeCtx = ctx;
+          this.setActiveContext(ctx);
           await this.lockChatGroup(ctx.panel);
           return;
         }
@@ -694,7 +723,7 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
     if (sessionId) ctx.checkpoints.setSession(sessionId);
     this.adoptPanel(ctx);
     this.sessions.add(ctx);
-    this.activeCtx = ctx;
+    this.setActiveContext(ctx);
     // Lock the chat's editor group so files opened from the explorer go to another
     // group instead of replacing the chat tab (lets you view files + chat together).
     await this.lockChatGroup(panel);
@@ -718,7 +747,7 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
     det.blank = false;
     this.adoptPanel(det);
     this.sessions.add(det);
-    this.activeCtx = det;
+    this.setActiveContext(det);
     await this.lockChatGroup(panel);
     // History + busy state are restored when its webview fires `ready`.
   }
@@ -735,8 +764,11 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
     panel.iconPath = vscode.Uri.joinPath(this.context.extensionUri, "media", "icon.svg");
     panel.webview.html = this.html(panel.webview);
     ctx.webview = panel.webview;
+    panel.onDidChangeViewState(({ webviewPanel }) => {
+      if (webviewPanel.active) this.setActiveContext(ctx);
+    });
     panel.webview.onDidReceiveMessage((m: FromWebview) => {
-      this.activeCtx = ctx;
+      if (panel.active) this.setActiveContext(ctx);
       this.onPanelMessage(ctx, m);
     });
     panel.onDidDispose(() => this.onPanelClosed(ctx));
@@ -762,7 +794,7 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
   private onPanelClosed(ctx: SessionCtx): void {
     this.sessions.delete(ctx);
     if (ctx.sessionId) this.lastClosedSessionId = ctx.sessionId;
-    if (this.activeCtx === ctx) this.activeCtx = undefined;
+    if (this.activeCtx === ctx) this.setActiveContext();
     if (ctx.proc && !ctx.proc.isExited && ctx.sessionId) {
       ctx.lastUsedAt = Date.now();
       this.detached.set(ctx.sessionId, ctx);
@@ -830,7 +862,7 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
     if (sid) ctx.checkpoints.setSession(sid);
     this.adoptPanel(ctx);
     this.sessions.add(ctx);
-    this.activeCtx = ctx;
+    if (panel.active) this.setActiveContext(ctx);
     await this.lockChatGroup(panel);
   }
 
@@ -902,7 +934,7 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
   }
 
   async showSessions(): Promise<void> {
-    this.refreshSessions();
+    this.refreshSessions({ showProgress: true });
     this.reveal();
   }
 
@@ -962,7 +994,7 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
           break; // 心跳，无需处理（上面已归零计数）
         case "ready":
         case "listSessions":
-          this.refreshSessions();
+          this.refreshSessions({ showProgress: true });
           this.postUpdateDot();
           this.fetchUsage();
           break;
@@ -975,7 +1007,11 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
           this.fetchUsage(true);
           break;
         case "openSession":
-          await this.openSession(m.sessionId);
+          try {
+            await this.openSession(m.sessionId);
+          } finally {
+            this.postActiveSession(m.requestId);
+          }
           break;
         case "newInEditor":
           await this.openSession(undefined);
@@ -1056,6 +1092,9 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
           break;
         case "syncFolders":
           await this.syncFolders();
+          break;
+        case "getSubagentOutput":
+          await this.loadSubagentOutput(ctx, m.agentId, m.requestId);
           break;
         case "editMessage":
           await this.editMessage(ctx, m.checkpointId, m.text, m.images);
@@ -1207,6 +1246,21 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
     return task.name === FOLDER_SYNC_TASK && task.source === FOLDER_SYNC_SOURCE;
   }
 
+  private async loadSubagentOutput(ctx: SessionCtx, agentId: string, requestId: number): Promise<void> {
+    const sessionId = ctx.sessionId;
+    let output = { text: "", completed: false };
+    let unavailable = !sessionId || !isSubagentId(agentId);
+    if (sessionId && !unavailable) {
+      try {
+        output = this.remote ? await this.remote.readSubagentOutput(sessionId, agentId) : this.store.readSubagentOutput(sessionId, agentId);
+      } catch (error) {
+        this.output.appendLine(`[subagent] ${String(error)}`);
+        unavailable = true;
+      }
+    }
+    if (ctx.sessionId === sessionId) this.post(ctx, { kind: "subagent_output", requestId, ...output, unavailable });
+  }
+
   private setFolderSyncRunning(running: boolean): void {
     this.folderSyncRunning = running;
     for (const ctx of this.sessions) this.post(ctx, { kind: "folder_sync", running });
@@ -1271,6 +1325,7 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
     }
     if (sid && this.store.findFile(sid)) {
       ctx.sessionId = sid;
+      if (this.activeCtx === ctx) this.postActiveSession();
       ctx.checkpoints.setSession(sid);
       this.loadSessionInto(ctx, sid);
     } else {
@@ -2968,7 +3023,7 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
       for (const ctx of [...this.sessions]) {
         if (ctx.sessionId === id) {
           this.sessions.delete(ctx);
-          if (this.activeCtx === ctx) this.activeCtx = undefined;
+          if (this.activeCtx === ctx) this.setActiveContext();
           if (ctx.proc) waits.push(ctx.proc.disposeAndWait());
           ctx.proc = undefined;
           ctx.panel.dispose();
@@ -3647,6 +3702,11 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
   .upd-banner.hidden { display: none; }
   .upd-banner svg { width: 15px; height: 15px; color: #d97757; }
   .upd-banner b { font-weight: 600; }
+  .session-sync { flex: 0 0 auto; margin: 2px 10px 9px; font-size: 11.5px; color: var(--vscode-descriptionForeground); }
+  .session-sync[data-phase="error"] { color: var(--vscode-errorForeground); }
+  .session-sync-label { display: flex; justify-content: space-between; gap: 8px; }
+  .session-sync-percent { font-variant-numeric: tabular-nums; }
+  .session-sync progress:not([hidden]) { display: block; width: 100%; height: 4px; margin-top: 5px; accent-color: var(--vscode-progressBar-background, #3794ff); }
   .list { padding: 2px 6px 12px; flex: 1 1 auto; min-height: 40px; overflow-y: auto; }
   .empty { opacity: .5; text-align: center; padding: 26px 10px; font-size: 12px; }
   .row { display: flex; align-items: center; gap: 8px; padding: 7px 8px; border-radius: 6px; cursor: pointer; position: relative; }
@@ -3696,7 +3756,16 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
   </div>
   <button id="upd-banner" class="upd-banner hidden">${ICONS.update}<span>发现新版本 <b id="upd-ver"></b> · 点击更新</span></button>
   <button id="new" class="new">${ICONS.add}<span>新建会话</span></button>
-  <div id="list" class="list"><div class="empty">暂无会话</div></div>
+  <div id="session-sync" class="session-sync" ${this.remote ? "" : "hidden"}>
+    <div class="session-sync-label">
+      <span id="session-sync-status" role="status">正在获取会话列表…</span>
+      <span id="session-sync-percent" class="session-sync-percent" aria-hidden="true" hidden></span>
+      <button id="session-sync-retry" class="abtn" hidden>重试</button>
+    </div>
+    <progress id="session-sync-bar" aria-label="远端会话同步进度"></progress>
+  </div>
+  <div id="empty-sessions" class="empty" ${this.remote ? "hidden" : ""}>暂无会话</div>
+  <div id="list" class="list"></div>
 
   <script nonce="${nonce}">
     const vscode = acquireVsCodeApi();
@@ -3712,6 +3781,8 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
     const PIN = ${JSON.stringify(PIN)};
     const EYE = ${JSON.stringify(EYE)}, EYE_OFF = ${JSON.stringify(EYE_OFF)};
     let sessions = [], activeId = null, runningIds = new Set(), multi = false, editingTitle = false;
+    let nextOpenRequest = 0, pendingOpenRequest;
+    let receivedSessions = ${!this.remote};
     const sel = new Set();
     const $ = (id) => document.getElementById(id);
 
@@ -3750,10 +3821,40 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
       return row;
     }
 
+    function updateEmptySessions() {
+      $("empty-sessions").hidden = !receivedSessions || sessions.length > 0 || !$("session-sync").hidden;
+    }
+
+    function renderSessionSync(progress) {
+      const panel = $("session-sync"), bar = $("session-sync-bar");
+      const downloading = progress.phase === "downloading";
+      const failed = progress.phase === "error";
+      panel.dataset.phase = progress.phase;
+      panel.hidden = progress.phase === "idle";
+      bar.hidden = failed;
+      $("session-sync-retry").hidden = !failed;
+      const text = failed ? "会话同步失败"
+        : downloading ? "正在拉取会话记录…" : "正在获取会话列表…";
+      const status = $("session-sync-status");
+      if (status.textContent !== text) status.textContent = text;
+      let percent = "";
+      if (downloading) {
+        bar.max = progress.totalBytes;
+        bar.value = progress.receivedBytes;
+        percent = Math.floor(100 * progress.receivedBytes / progress.totalBytes) + "%";
+      } else {
+        bar.removeAttribute("value");
+      }
+      const percentage = $("session-sync-percent");
+      percentage.hidden = !downloading;
+      percentage.textContent = percent;
+      updateEmptySessions();
+    }
+
     function render() {
       if (editingTitle) return;
       const list = $("list");
-      if (!sessions.length) { list.innerHTML = '<div class="empty">暂无会话</div>'; return; }
+      updateEmptySessions();
       list.innerHTML = "";
       const pinned = sessions.filter((s) => s.pinned);
       const others = sessions.filter((s) => !s.pinned);
@@ -3773,7 +3874,18 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
     }
 
     function toggle(id, on) { if (on) sel.add(id); else sel.delete(id); $("delsel").classList.toggle("hidden", sel.size === 0); render(); }
-    function open(id) { vscode.postMessage({ type: "openSession", sessionId: id }); }
+    function selectSession(id) {
+      if (activeId === id) return;
+      activeId = id;
+      for (const row of $("list").querySelectorAll(".row")) {
+        row.classList.toggle("active", row.dataset.id === activeId);
+      }
+    }
+    function open(id) {
+      pendingOpenRequest = ++nextOpenRequest;
+      selectSession(id);
+      vscode.postMessage({ type: "openSession", sessionId: id, requestId: pendingOpenRequest });
+    }
     function confirmDel(ids) { if (ids.length) vscode.postMessage({ type: "deleteSessions", sessionIds: ids }); }
 
     function rename(id) {
@@ -3804,6 +3916,7 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
       input.addEventListener("blur", () => commit(true));
     }
     $("new").addEventListener("click", () => vscode.postMessage({ type: "newInEditor" }));
+    $("session-sync-retry").addEventListener("click", () => vscode.postMessage({ type: "listSessions" }));
     function exitMulti() {
       multi = false;
       document.body.classList.remove("multi");
@@ -3825,7 +3938,10 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
       const m = ev.data;
       if (m && m.kind === "ping") { vscode.postMessage({ type: "pong", id: m.id }); return; }
       if (m && m.kind === "sessions") {
-        sessions = m.list || []; activeId = m.activeId || null;
+        sessions = m.list || [];
+        if (pendingOpenRequest === undefined) selectSession(m.activeId ?? null);
+        receivedSessions = true;
+        if ($("session-sync").dataset.phase === "error") renderSessionSync({ phase: "idle" });
         if (m.runningIds !== undefined) runningIds = new Set(m.runningIds || []);
         const hadSel = sel.size > 0;
         for (const id of [...sel]) if (!sessions.find((s) => s.id === id)) sel.delete(id);
@@ -3834,6 +3950,14 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
         if (multi && hadSel && sel.size === 0) { exitMulti(); return; }
         $("delsel").classList.toggle("hidden", sel.size === 0);
         render();
+      } else if (m && m.kind === "active_session") {
+        if (m.requestId !== undefined) {
+          if (m.requestId !== pendingOpenRequest) return;
+          pendingOpenRequest = undefined;
+        }
+        if (pendingOpenRequest === undefined) selectSession(m.activeId ?? null);
+      } else if (m && m.kind === "session_sync") {
+        renderSessionSync(m.progress);
       } else if (m && m.kind === "running") {
         runningIds = new Set(m.sessionIds || []);
         render();

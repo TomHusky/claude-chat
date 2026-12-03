@@ -52,7 +52,9 @@ export type ToWebview =
   | { kind: "thinking_delta"; text: string }
   | { kind: "tool_input"; toolId: string; name: string; displayName?: string; input: Record<string, unknown> }
   | { kind: "tool_input_partial"; toolId: string; name: string; json: string }
-  | { kind: "tool_result"; toolUseId: string; content: string; isError: boolean }
+  | { kind: "tool_result"; toolUseId: string; content: string; isError: boolean; subagent?: SubagentResult }
+  | { kind: "subagent_finished"; toolUseId?: string; agentId: string; status: SubagentOutcome }
+  | ({ kind: "subagent_output"; requestId: number; unavailable?: boolean } & SubagentOutput)
   | {
       kind: "permission_request";
       requestId: string;
@@ -94,6 +96,8 @@ export type ToWebview =
   // Full conversation replacement (switching/restoring sessions)
   | { kind: "load_history"; items: TimelineItem[]; sessionId?: string; checkpoints?: CheckpointSummary[] }
   | { kind: "sessions"; list: SessionSummary[]; activeId?: string; runningIds?: string[] }
+  | { kind: "active_session"; activeId?: string; requestId?: number }
+  | { kind: "session_sync"; progress: SessionSyncProgress }
   | { kind: "running"; sessionIds: string[] }
   // A restore point was created for the turn just sent (live).
   | { kind: "checkpoint_marker"; checkpointId: string; userText: string }
@@ -129,6 +133,10 @@ export interface SessionSummary {
   /** 用户在会话列表里手动置顶——由宿主根据 globalState 里的置顶集合回填。 */
   pinned?: boolean;
 }
+
+export type SessionSyncProgress =
+  | { phase: "idle" | "listing" | "error" }
+  | { phase: "downloading"; receivedBytes: number; totalBytes: number };
 
 export interface CheckpointSummary {
   /** 真实还原点为 uuid；`turn:<行号>` 是从 transcript 合成的还原点（该轮没有文件
@@ -174,10 +182,30 @@ export type TimelineItem =
       input?: Record<string, unknown>;
       result?: string;
       isError?: boolean;
+      subagent?: SubagentResult;
+      subagentOutcome?: SubagentOutcome;
       permission?: "allow" | "deny" | "pending";
     }
   | { type: "checkpoint"; id: string; label: string }
   | { type: "compaction"; preTokens: number; postTokens: number };
+
+export interface SubagentResult {
+  id: string;
+  background: boolean;
+  report?: string;
+}
+
+export interface SubagentOutput {
+  text: string;
+  completed: boolean;
+}
+
+export type SubagentOutcome = "completed" | "failed" | "stopped";
+
+export const isSubagentTool = (name: string) => name === "Agent" || name === "Task";
+export const isSubagentId = (value: unknown): value is string => typeof value === "string" && /^[a-zA-Z0-9-]{1,80}$/.test(value);
+export const isSubagentOutcome = (value: unknown): value is SubagentOutcome =>
+  value === "completed" || value === "failed" || value === "stopped";
 
 // ---- Webview -> extension host --------------------------------------------
 
@@ -200,7 +228,7 @@ export type FromWebview =
   | { type: "permission"; requestId: string; behavior: "allow" | "deny"; suggestionId?: string }
   | { type: "answerQuestion"; requestId: string; answers: Record<string, string | string[]> }
   | { type: "listSessions" }
-  | { type: "openSession"; sessionId: string }
+  | { type: "openSession"; sessionId: string; requestId: number }
   | { type: "newInEditor" }
   | { type: "renameSession"; sessionId: string; title: string }
   /** 会话列表里置顶/取消置顶——宿主把 sessionId 加入/移出 globalState 的置顶集合。 */
@@ -215,6 +243,7 @@ export type FromWebview =
   | { type: "addContext" }
   | { type: "pickFiles" }
   | { type: "syncFolders" }
+  | { type: "getSubagentOutput"; agentId: string; requestId: number }
   | { type: "openDiff"; path: string }
   | { type: "acceptFile"; path: string }
   | { type: "revertFile"; path: string }

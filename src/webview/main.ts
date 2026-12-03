@@ -1,7 +1,7 @@
 import MarkdownIt from "markdown-it";
 import hljs from "highlight.js/lib/common";
-import type { FromWebview, TimelineItem, ToWebview } from "../shared";
-import { ICONS as ICON } from "../shared";
+import type { FromWebview, SubagentOutcome, SubagentResult, TimelineItem, ToWebview } from "../shared";
+import { ICONS as ICON, isSubagentTool } from "../shared";
 
 // ---------------------------------------------------------------------------
 // VS Code bridge
@@ -35,7 +35,7 @@ const mdFull = new MarkdownIt({ html: false, linkify: true, breaks: true });
 
 const COLLAPSE_THRESHOLD = 6; // code blocks longer than this collapse to a 3-line preview
 
-mdFull.renderer.rules.fence = (tokens, idx) => {
+mdFull.renderer.rules.fence = (tokens, idx, _options, env) => {
   const token = tokens[idx];
   const info = (token.info || "").trim();
   const lang = info.split(/\s+/)[0] || "";
@@ -57,7 +57,7 @@ mdFull.renderer.rules.fence = (tokens, idx) => {
     // that visibly stalls the finalize step. Plain text is fine there.
     body = escapeHtml(token.content);
   }
-  return wrapCodeBlock(body, lang, token.content, true, true);
+  return wrapCodeBlock(body, lang, token.content, !env?.readOnly, true);
 };
 
 /**
@@ -215,6 +215,9 @@ function finalizeTurn(durationMs?: number) {
   removeWorking();
   cancelPendingInteractions();
   if (assistantEl) {
+    for (const card of assistantEl.querySelectorAll<HTMLElement>(".agent-card.running")) {
+      setSubagentStatus(card, userStopped ? "stopped" : "unavailable");
+    }
     assistantEl.classList.remove("streaming-turn");
     assistantEl.querySelector(".thread-active")?.remove(); // stop the progress pulse
     const body = assistantEl.querySelector(".msg-body");
@@ -386,6 +389,11 @@ function foldLeakedToolXml(text: string): string {
   return text.replace(/<invoke name=[\s\S]*?<\/invoke>/g, (blk) => "\n```xml\n" + blk.trim() + "\n```\n");
 }
 
+function renderAssistantMarkdown(container: HTMLElement, text: string, readOnly = false) {
+  container.innerHTML = mdFull.render(foldLeakedToolXml(text), { readOnly });
+  linkifyRefs(container);
+}
+
 /** Snap the live block to its full text, rendered with syntax highlighting. */
 function finalizeLive() {
   if (typewriterRAF) {
@@ -393,8 +401,7 @@ function finalizeLive() {
     typewriterRAF = 0;
   }
   if (!liveBlock) return;
-  liveBlock.el.innerHTML = mdFull.render(foldLeakedToolXml(liveBlock.raw));
-  linkifyRefs(liveBlock.el);
+  renderAssistantMarkdown(liveBlock.el, liveBlock.raw);
   removeWorking(); // the text block is done — drop the "Thinking" pill
   updateActiveLine();
   maybeScroll();
@@ -949,7 +956,7 @@ window.addEventListener("message", (ev: MessageEvent<ToWebview>) => {
       break;
     case "refs_validated":
       for (const id of m.invalid) {
-        const e = messagesEl.querySelector(`[data-ref-id="${id}"]`) as HTMLElement | null;
+        const e = document.querySelector<HTMLElement>(`[data-ref-id="${id}"]`);
         if (e) unlinkRef(e);
       }
       break;
@@ -961,7 +968,16 @@ window.addEventListener("message", (ev: MessageEvent<ToWebview>) => {
       else updateToolPartial(m.toolId, m.name, m.json);
       break;
     case "tool_result":
-      setToolResult(m.toolUseId, m.content, m.isError);
+      setToolResult(m.toolUseId, m.content, m.isError, m.subagent);
+      break;
+    case "subagent_finished": {
+      const card = (m.toolUseId ? toolCards.get(m.toolUseId) : undefined)
+        ?? [...toolCards.values()].find((card) => subagentCards.get(card)?.agentId === m.agentId);
+      if (card) finishSubagent(card, m.status);
+      break;
+    }
+    case "subagent_output":
+      receiveSubagentOutput(m);
       break;
     case "permission_request":
       setGlow("waiting"); // parked on the user — the rim pulses faster
@@ -1155,6 +1171,177 @@ function onTextDelta(text: string) {
 const FILE_VIEW_TOOLS = new Set(["Read", "Edit", "Write", "MultiEdit", "NotebookEdit", "Skill"]);
 const DIFF_TOOLS = new Set(["Edit", "Write", "MultiEdit", "NotebookEdit"]);
 
+type SubagentStatus = SubagentOutcome | "running" | "background" | "unavailable";
+interface SubagentCard {
+  name: HTMLElement;
+  badge: HTMLElement;
+  description: string;
+  agentType: string;
+  prompt: string;
+  status: SubagentStatus;
+  agentId?: string;
+  background?: boolean;
+  report?: string;
+  transcript?: string;
+}
+
+const subagentCards = new WeakMap<HTMLElement, SubagentCard>();
+const subagentStatusLabels: Record<SubagentStatus, string> = {
+  running: "执行中", background: "已派发", completed: "已完成",
+  failed: "失败", stopped: "已中断", unavailable: "未收到结果",
+};
+
+const subagentDialog = el("dialog", "agent-dialog");
+subagentDialog.setAttribute("aria-labelledby", "agent-dialog-title");
+const agentSheet = el("div", "agent-dialog-sheet");
+const agentDialogHeader = el("header", "agent-dialog-header");
+const agentDialogTitle = el("h2");
+agentDialogTitle.id = "agent-dialog-title";
+const agentDialogMeta = el("div", "agent-dialog-meta");
+const agentTitleGroup = el("div", "agent-dialog-title-group");
+agentTitleGroup.append(agentDialogTitle, agentDialogMeta);
+const agentClose = el("button", "agent-dialog-action", "关闭");
+agentClose.autofocus = true;
+agentClose.onclick = () => subagentDialog.close();
+agentDialogHeader.append(agentTitleGroup, agentClose);
+
+const agentDialogBody = el("div", "agent-dialog-body");
+const agentPrompt = el("section", "agent-dialog-section");
+const agentPromptHeader = el("div", "agent-dialog-section-header");
+const agentPromptToggle = el("button", "agent-dialog-action", "展开");
+agentPromptToggle.hidden = true;
+agentPromptToggle.setAttribute("aria-controls", "agent-dialog-prompt-text");
+agentPromptHeader.append(el("h3", "", "任务说明"), agentPromptToggle);
+const agentPromptBody = el("div", "agent-dialog-prompt");
+const agentPromptText = el("pre", "agent-dialog-text collapsed");
+agentPromptText.id = "agent-dialog-prompt-text";
+agentPromptBody.appendChild(agentPromptText);
+agentPrompt.append(agentPromptHeader, agentPromptBody);
+const agentResult = el("section", "agent-dialog-section");
+const agentResultHeader = el("div", "agent-dialog-section-header");
+const agentResultTitle = el("h3");
+const agentCopy = el("button", "agent-dialog-action", "复制 Markdown");
+agentResultHeader.append(agentResultTitle, agentCopy);
+const agentResultText = el("div", "md agent-dialog-output");
+const agentResultStatus = el("p", "agent-dialog-meta");
+agentResultStatus.setAttribute("role", "status");
+agentResult.append(agentResultHeader, agentResultStatus, agentResultText);
+agentDialogBody.append(agentPrompt, agentResult);
+agentSheet.append(agentDialogHeader, agentDialogBody);
+subagentDialog.appendChild(agentSheet);
+document.body.appendChild(subagentDialog);
+
+let openSubagent: { card: HTMLElement; requestId?: number; unavailable?: boolean; refreshAfterRequest?: boolean } | undefined;
+let subagentRequestId = 0;
+let subagentRefreshTimer = 0;
+let renderedSubagentMarkdown = "";
+subagentDialog.addEventListener("close", () => {
+  if (subagentDialog.open) return;
+  openSubagent = undefined;
+  window.clearTimeout(subagentRefreshTimer);
+});
+subagentDialog.addEventListener("click", (event) => {
+  if (event.target === subagentDialog) subagentDialog.close();
+});
+document.addEventListener("visibilitychange", () => {
+  if (document.hidden) window.clearTimeout(subagentRefreshTimer);
+  else requestSubagentOutput();
+});
+agentCopy.onclick = () => send({ type: "copy", text: renderedSubagentMarkdown });
+
+function setAgentPromptExpanded(expanded: boolean) {
+  agentPromptText.classList.toggle("collapsed", !expanded);
+  agentPromptToggle.setAttribute("aria-expanded", String(expanded));
+  agentPromptToggle.textContent = expanded ? "收起" : "展开";
+}
+
+function updateAgentPromptToggle() {
+  if (!subagentDialog.open || agentPrompt.hidden) return;
+  const lineHeight = parseFloat(getComputedStyle(agentPromptText).lineHeight);
+  agentPromptToggle.hidden = agentPromptText.scrollHeight <= Math.ceil(2 * lineHeight);
+}
+
+agentPromptToggle.onclick = () => setAgentPromptExpanded(agentPromptText.classList.contains("collapsed"));
+new ResizeObserver(updateAgentPromptToggle).observe(agentPromptText);
+
+function renderSubagentDialog() {
+  if (!openSubagent) return;
+  const state = subagentCards.get(openSubagent.card)!;
+  agentDialogTitle.textContent = state.description;
+  agentDialogMeta.textContent = [state.agentType, subagentStatusLabels[state.status]].filter(Boolean).join(" · ");
+  agentPrompt.hidden = !state.prompt;
+  if (agentPromptText.textContent !== state.prompt) {
+    agentPromptText.textContent = state.prompt;
+    updateAgentPromptToggle();
+  }
+  const waiting = state.status === "running" || state.status === "background";
+  agentResultTitle.textContent = waiting ? "执行输出" : "执行结果";
+  const output = state.report || state.transcript || "";
+  agentCopy.hidden = agentResultText.hidden = !output;
+  if (renderedSubagentMarkdown !== output) {
+    const { scrollTop, scrollHeight, clientHeight } = agentDialogBody;
+    const keepBottom = !!renderedSubagentMarkdown && scrollTop > 0 && scrollHeight - scrollTop - clientHeight < 24;
+    renderedSubagentMarkdown = output;
+    renderAssistantMarkdown(agentResultText, output, true);
+    if (keepBottom) agentDialogBody.scrollTop = agentDialogBody.scrollHeight;
+  }
+  let status = "";
+  if (openSubagent.unavailable) status = "暂时无法读取子 Agent 的输出。";
+  else if (!output) {
+    if (waiting) status = "等待子 Agent 输出…";
+    else status = openSubagent.requestId === undefined ? "没有可显示的输出。" : "正在读取输出…";
+  }
+  agentResultStatus.hidden = !status;
+  if (agentResultStatus.textContent !== status) agentResultStatus.textContent = status;
+}
+
+function requestSubagentOutput(refreshAfterPending = false) {
+  if (!openSubagent || !subagentDialog.open || document.hidden) return;
+  const state = subagentCards.get(openSubagent.card)!;
+  if (!state.background || !state.agentId) return;
+  window.clearTimeout(subagentRefreshTimer);
+  if (openSubagent.requestId !== undefined) {
+    if (refreshAfterPending) openSubagent.refreshAfterRequest = true;
+    return;
+  }
+  openSubagent.requestId = ++subagentRequestId;
+  send({ type: "getSubagentOutput", requestId: subagentRequestId, agentId: state.agentId });
+  renderSubagentDialog();
+}
+
+function receiveSubagentOutput(m: Extract<ToWebview, { kind: "subagent_output" }>) {
+  const opened = openSubagent;
+  if (!opened || !subagentDialog.open || opened.requestId !== m.requestId) return;
+  const state = subagentCards.get(opened.card)!;
+  if (m.text) state.transcript = m.text;
+  opened.requestId = undefined;
+  opened.unavailable = !!m.unavailable;
+  if (m.completed && state.status === "background") setSubagentStatus(opened.card, "completed");
+  else renderSubagentDialog();
+  if (opened.refreshAfterRequest) {
+    opened.refreshAfterRequest = false;
+    requestSubagentOutput();
+  } else if (state.status === "background" && !document.hidden) {
+    subagentRefreshTimer = window.setTimeout(requestSubagentOutput, 2000);
+  }
+}
+
+function setSubagentStatus(card: HTMLElement, status: SubagentStatus) {
+  const state = subagentCards.get(card);
+  if (!state) return;
+  state.status = status;
+  state.badge.textContent = subagentStatusLabels[status];
+  state.badge.dataset.status = status;
+  card.classList.toggle("running", status === "running");
+  card.closest(".step")?.classList.toggle("error", status === "failed" || status === "stopped");
+  if (openSubagent?.card === card) renderSubagentDialog();
+}
+
+function finishSubagent(card: HTMLElement, status: SubagentOutcome) {
+  setSubagentStatus(card, status);
+  if (openSubagent?.card === card) requestSubagentOutput(true);
+}
+
 function createToolCard(parent: HTMLElement, toolId: string, name: string): HTMLElement {
   if (toolCards.has(toolId)) return toolCards.get(toolId)!;
   const compact = FILE_VIEW_TOOLS.has(name);
@@ -1162,15 +1349,41 @@ function createToolCard(parent: HTMLElement, toolId: string, name: string): HTML
   card.dataset.toolId = toolId;
   card.dataset.toolName = name;
   const head = el("div", "tool-head");
-  const icon = compact ? "" : toolIcon(name);
-  // 与官方 Claude Code 一致：TodoWrite 卡片标题显示为 "Update Todos"。
-  const displayName = name === "TodoWrite" ? "Update Todos" : name;
-  head.innerHTML =
-    `<span class="tool-name">${escapeHtml(displayName)}</span>` +
-    `${icon ? `<span class="tool-icon">${icon}</span>` : ""}` +
-    `<span class="tool-why"></span><span class="tool-sub"></span>` +
-    `<div class="tool-actions"></div>`;
   const bodyWrap = el("div", "tool-body");
+  if (isSubagentTool(name)) {
+    card.classList.add("agent-card");
+    const trigger = el("button", "agent-card-trigger");
+    trigger.setAttribute("aria-haspopup", "dialog");
+    trigger.title = "查看子 Agent 详情";
+    const icon = el("span", "tool-icon");
+    icon.innerHTML = ICON.task;
+    const nameLabel = el("span", "agent-card-name", "子 Agent");
+    const badge = el("span", "agent-card-status", subagentStatusLabels.running);
+    badge.dataset.status = "running";
+    const chevron = el("span", "agent-card-chevron");
+    chevron.innerHTML = ICON.chevronRight;
+    trigger.append(icon, nameLabel, badge, chevron);
+    head.appendChild(trigger);
+    subagentCards.set(card, { name: nameLabel, badge, description: "子 Agent", agentType: "", prompt: "", status: "running" });
+    trigger.onclick = () => {
+      openSubagent = { card };
+      setAgentPromptExpanded(false);
+      renderSubagentDialog();
+      subagentDialog.showModal();
+      updateAgentPromptToggle();
+      agentDialogBody.scrollTop = 0;
+      requestSubagentOutput();
+    };
+  } else {
+    const icon = compact ? "" : toolIcon(name);
+    // 与官方 Claude Code 一致：TodoWrite 卡片标题显示为 "Update Todos"。
+    const displayName = name === "TodoWrite" ? "Update Todos" : name;
+    head.innerHTML =
+      `<span class="tool-name">${escapeHtml(displayName)}</span>` +
+      `${icon ? `<span class="tool-icon">${icon}</span>` : ""}` +
+      `<span class="tool-why"></span><span class="tool-sub"></span>` +
+      `<div class="tool-actions"></div>`;
+  }
   card.append(head, bodyWrap);
   // Wrap as a timeline step with a node dot on the left rail (green for edits).
   const step = el("div", "step" + (DIFF_TOOLS.has(name) ? " edit" : ""));
@@ -1187,6 +1400,15 @@ function updateToolInput(toolId: string, name: string, input: Record<string, unk
   if (name === "AskUserQuestion") return; // rendered as an interactive picker, not a card
   let card = toolCards.get(toolId);
   if (!card) card = createToolCard(ensureAssistant(), toolId, name);
+  const agent = subagentCards.get(card);
+  if (agent) {
+    agent.agentType = String(input.subagent_type ?? input.agentType ?? "");
+    agent.description = String(input.description ?? "").trim() || agent.agentType || "子 Agent";
+    agent.name.textContent = agent.description;
+    agent.prompt = typeof input.prompt === "string" ? input.prompt : JSON.stringify(input, null, 2);
+    if (openSubagent?.card === card) renderSubagentDialog();
+    return;
+  }
   const sub = card.querySelector(".tool-sub") as HTMLElement;
   const bodyWrap = card.querySelector(".tool-body") as HTMLElement;
   const { subtitle, html } = renderToolInput(name, input);
@@ -1318,9 +1540,27 @@ function prettyHost(url: string): string {
   }
 }
 
-function setToolResult(toolUseId: string, content: string, isError: boolean) {
+function setToolResult(toolUseId: string, content: string, isError: boolean, subagent?: SubagentResult) {
   const card = toolCards.get(toolUseId);
   if (!card) return;
+  const agent = subagentCards.get(card);
+  if (agent) {
+    const interrupted = isInterruptSentinel(content);
+    const background = !!subagent?.background && !isError && !interrupted;
+    const fetchFirstOutput = background && !agent.background && openSubagent?.card === card && subagentDialog.open;
+    agent.agentId = subagent?.id;
+    agent.background = background;
+    if (background) {
+      if (agent.status === "running" || agent.status === "unavailable") setSubagentStatus(card, "background");
+      if (fetchFirstOutput) requestSubagentOutput();
+    } else {
+      agent.report = subagent?.report?.trim() || truncateText(content, 50_000);
+      setSubagentStatus(card, interrupted ? "stopped" : isError ? "failed" : "completed");
+    }
+    if (isBusy && !interrupted) showWorking();
+    maybeScroll();
+    return;
+  }
   card.classList.remove("running");
   // Abnormal endings: mark the node red and show WHY it stopped.
   const interrupted = isInterruptSentinel(content);
@@ -1488,27 +1728,6 @@ function renderToolInput(name: string, input: Record<string, unknown>): { subtit
       // No syntax colours on shell commands — flags/strings lighting up in
       // four hues adds noise, not structure. Plain mono, one colour.
       return { subtitle, html: codeBlock(cmd, "") };
-    }
-    case "Task":
-    case "Agent": {
-      // A subagent launch is a task briefing, not a JSON payload: agent type on
-      // the title line, the prompt as readable prose (collapsed when long).
-      const type = String(input.subagent_type ?? input.agentType ?? "");
-      const desc = String(input.description ?? "");
-      const prompt = String(input.prompt ?? "");
-      if (!prompt) return { subtitle: desc || type, html: codeBlock(truncateText(JSON.stringify(input, null, 2), 3000), "json") };
-      const subtitle = [desc, type && desc !== type ? type : ""].filter(Boolean).join(" · ");
-      const lines = prompt.split("\n").length;
-      const long = lines > COLLAPSE_THRESHOLD || prompt.length > 420;
-      const expand = long
-        ? `<button class="code-expand" data-action="toggle-code">${ICON.chevron}展开全部 ${lines} 行</button>`
-        : "";
-      return {
-        subtitle,
-        html:
-          `<div class="code-block agent-brief${long ? " collapsible collapsed" : ""}" data-lines="${lines}">` +
-          `<div class="code-body"><pre>${escapeHtml(prompt)}</pre></div>${expand}</div>`,
-      };
     }
     case "Grep": {
       // pattern in the header; path/glob as a muted tail. No JSON body.
@@ -1870,6 +2089,7 @@ const HISTORY_CHUNK = 30; // 「加载更多」每次只向上渲染 30 轮—�
 let historyState: { items: TimelineItem[]; checkpoints: { id: string; label: string; userText?: string }[] } | null = null;
 
 function loadHistory(items: TimelineItem[], checkpoints?: { id: string; label: string; userText?: string }[], sessionId?: string) {
+  if (subagentDialog.open) subagentDialog.close();
   historyState = { items, checkpoints: checkpoints || [] };
   seedInputHistory(items); // ↑ 能调回本会话之前发过的消息
   if (sessionId) vscode.setState({ sessionId });
@@ -2065,8 +2285,7 @@ function renderItemRange(items: TimelineItem[], from: number, to: number, cpByOr
     } else if (it.type === "assistant_text") {
       const body = ensureAssistant();
       const seg = el("div", "md text-seg");
-      seg.innerHTML = mdFull.render(foldLeakedToolXml(it.text));
-      linkifyRefs(seg);
+      renderAssistantMarkdown(seg, it.text);
       body.appendChild(seg);
     } else if (it.type === "thinking") {
       // A quiet timeline node, like the official panel — the reply's first
@@ -2098,9 +2317,10 @@ function renderItemRange(items: TimelineItem[], from: number, to: number, cpByOr
         continue;
       }
       const body = ensureAssistant();
-      createToolCard(body, it.toolId, it.name);
+      const card = createToolCard(body, it.toolId, it.name);
       if (it.input) updateToolInput(it.toolId, it.name, it.input);
-      if (it.result != null) setToolResult(it.toolId, it.result, !!it.isError);
+      if (it.result != null) setToolResult(it.toolId, it.result, !!it.isError, it.subagent);
+      if (it.subagentOutcome) setSubagentStatus(card, it.subagentOutcome);
     }
   }
 }
@@ -3427,8 +3647,8 @@ cfHeader.onclick = (e) => {
   changedFiles.classList.toggle("collapsed");
 };
 
-// Event delegation: copy buttons & file links inside the message stream.
-messagesEl.addEventListener("click", (e) => {
+// Event delegation for rendered chat and subagent Markdown.
+function handleContentAction(e: MouseEvent) {
   const t = e.target as HTMLElement;
   const action = t.closest("[data-action]") as HTMLElement | null;
   if (!action) return;
@@ -3466,7 +3686,9 @@ messagesEl.addEventListener("click", (e) => {
     const name = action.dataset.symbol;
     if (name) send({ type: "openSymbol", name });
   }
-});
+}
+messagesEl.addEventListener("click", handleContentAction);
+agentResultText.addEventListener("click", handleContentAction);
 
 // ---------------------------------------------------------------------------
 // Helpers
@@ -3909,7 +4131,6 @@ function toolIcon(name: string): string {
     Bash: ICON.terminal,
     Grep: ICON.search,
     Glob: ICON.search,
-    Task: ICON.task,
     WebFetch: ICON.web,
     WebSearch: ICON.web,
   };
@@ -4050,6 +4271,7 @@ findPrev.onclick = () => { findGoto(-1); findInput.focus(); };
 findNext.onclick = () => { findGoto(1); findInput.focus(); };
 findClose.onclick = findCloseBar;
 window.addEventListener("keydown", (e) => {
+  if (subagentDialog.open) return;
   if ((e.metaKey || e.ctrlKey) && !e.altKey && (e.key === "f" || e.key === "F")) {
     e.preventDefault();
     findOpen();

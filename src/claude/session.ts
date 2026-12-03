@@ -1,7 +1,8 @@
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
-import { CTX_OPEN, CTX_CLOSE, SessionSummary, TimelineItem } from "../shared";
+import { CTX_OPEN, CTX_CLOSE, isSubagentId, isSubagentOutcome, isSubagentTool, SessionSummary, SubagentOutput, TimelineItem } from "../shared";
+import { SUBAGENT_TAIL_BYTES, subagentResult, subagentTranscriptOutput } from "./subagents";
 
 /**
  * Reads Claude Code's own on-disk session transcripts so we can list past
@@ -145,6 +146,7 @@ export class SessionStore {
     const abandoned = this.abandonedSet(all);
     const items: TimelineItem[] = [];
     const toolIndex = new Map<string, number>(); // tool_use_id -> items index
+    const subagentIndex = new Map<string, number>();
     let turnStartedAt: number | undefined;
     let turnDuration: { durationMs: number; estimated: boolean } | undefined;
     const emitTurnDuration = () => {
@@ -157,7 +159,15 @@ export class SessionStore {
     for (const o of all) {
       if (typeof o.uuid === "string" && abandoned.has(o.uuid)) continue;
       const ts = typeof o.timestamp === "string" ? Date.parse(o.timestamp) : NaN;
-      if (o.type === "user" && Array.isArray(o.message?.content)) {
+      if (o.type === "user" && o.origin?.kind === "task-notification") {
+        const notification = this.userText(o).trim();
+        const toolId = /<tool-use-id>([^<]+)<\/tool-use-id>/.exec(notification)?.[1]?.trim();
+        const agentId = /<task-id>([^<]+)<\/task-id>/.exec(notification)?.[1]?.trim();
+        const status = /<status>([^<]+)<\/status>/.exec(notification)?.[1]?.trim();
+        const index = (toolId ? toolIndex.get(toolId) : undefined) ?? (agentId ? subagentIndex.get(agentId) : undefined);
+        const item = index === undefined ? undefined : items[index];
+        if (item?.type === "tool" && isSubagentTool(item.name) && isSubagentOutcome(status)) item.subagentOutcome = status;
+      } else if (o.type === "user" && Array.isArray(o.message?.content)) {
         const images: string[] = [];
         for (const b of o.message.content) {
           if (b?.type === "tool_result") {
@@ -172,6 +182,13 @@ export class SessionStore {
                 const s = stringify(b.content);
                 item.result = s.length > 50_000 ? s.slice(0, 50_000) + "\n…（输出过长，历史视图已截断）" : s;
                 item.isError = !!b.is_error;
+                if (isSubagentTool(item.name)) {
+                  const subagent = subagentResult(o.toolUseResult);
+                  if (subagent) {
+                    item.subagent = subagent;
+                    subagentIndex.set(subagent.id, idx);
+                  }
+                }
               }
             }
           } else if (b?.type === "image") {
@@ -507,6 +524,14 @@ export class SessionStore {
       if (fs.existsSync(f)) return f;
     }
     return undefined;
+  }
+
+  readSubagentOutput(sessionId: string, agentId: string): SubagentOutput {
+    if (!isSubagentId(sessionId) || !isSubagentId(agentId)) return { text: "", completed: false };
+    const file = this.findFile(sessionId);
+    if (!file) return { text: "", completed: false };
+    const agentPath = path.join(path.dirname(file), sessionId, "subagents", `agent-${agentId}.jsonl`);
+    return subagentTranscriptOutput(this.readTailLines(agentPath, SUBAGENT_TAIL_BYTES));
   }
 
   /** 官方 CLI 在 ~/.claude 下按 sessionId 建的附属目录。只删 transcript 的话它们

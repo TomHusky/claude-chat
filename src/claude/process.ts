@@ -2,7 +2,8 @@
 // import（esbuild 打包时会内联进 bundle，宿主侧无需真实 ESM 解析）。
 import type { Options, Query, PermissionResult, SDKUserMessage, SpawnOptions, SpawnedProcess } from "@anthropic-ai/claude-agent-sdk" with { "resolution-mode": "import" };
 import { randomUUID } from "node:crypto";
-import { contextWindowFor, PermissionSuggestionView, ToWebview } from "../shared";
+import { contextWindowFor, isSubagentId, isSubagentOutcome, PermissionSuggestionView, ToWebview } from "../shared";
+import { subagentResult } from "./subagents";
 
 export interface ClaudeProcessOptions {
   claudePath: string;
@@ -556,7 +557,7 @@ export class ClaudeProcess {
     }
     // 停止后、旧轮 result 前的内容事件全是被停那轮的残留，丢掉。
     if (this.draining && (m.type === "stream_event" || m.type === "assistant" || m.type === "user")) return;
-    // 子 agent 内部事件不渲染（Task 的 tool_result 会汇总）。
+    // 子 Agent 的正文从独立记录读取；内部事件不能串进主会话的流。
     if ((m as any).parent_tool_use_id && (m.type === "stream_event" || m.type === "assistant" || m.type === "user")) return;
     switch (m.type) {
       case "system":
@@ -598,6 +599,10 @@ export class ClaudeProcess {
         // 握手期改过模式的话，init 报的还是 spawn 时的旧值，用覆盖值顶上。
         permissionMode: this.modeOverride ?? ev.permissionMode,
       });
+    } else if (ev.subtype === "task_notification") {
+      if (!ev.ambient && !ev.skip_transcript && isSubagentId(ev.task_id) && isSubagentOutcome(ev.status)) {
+        this.hooks.emit({ kind: "subagent_finished", toolUseId: ev.tool_use_id, agentId: ev.task_id, status: ev.status });
+      }
     } else if (ev.subtype === "status") {
       if (ev.status === "compacting") this.hooks.emit({ kind: "compacting" });
       else if (ev.compact_result) {
@@ -722,15 +727,18 @@ export class ClaudeProcess {
   }
 
   private handleUser(ev: any): void {
-    for (const block of ev.message?.content ?? []) {
-      if (block.type === "tool_result") {
-        this.hooks.emit({
-          kind: "tool_result",
-          toolUseId: block.tool_use_id,
-          content: stringifyToolResult(block.content),
-          isError: !!block.is_error,
-        });
-      }
+    const blocks = ev.message?.content;
+    if (!Array.isArray(blocks)) return;
+    const tools = blocks.filter((block) => block?.type === "tool_result");
+    const subagent = tools.length === 1 ? subagentResult(ev.tool_use_result) : undefined;
+    for (const block of tools) {
+      this.hooks.emit({
+        kind: "tool_result",
+        toolUseId: block.tool_use_id,
+        content: stringifyToolResult(block.content),
+        isError: !!block.is_error,
+        subagent,
+      });
     }
   }
 

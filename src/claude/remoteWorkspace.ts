@@ -1,14 +1,18 @@
 import * as fs from "node:fs";
-import * as os from "node:os";
 import * as path from "node:path";
-import { createHash } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
+import { Transform } from "node:stream";
+import { pipeline } from "node:stream/promises";
+import { createGunzip, gunzipSync } from "node:zlib";
 import type { SessionKey, SessionStore as SDKSessionStore, SpawnOptions } from "@anthropic-ai/claude-agent-sdk" with { "resolution-mode": "import" };
 import { HerdrClaudeProcess, HerdrConnection, remoteLoginCommand } from "./herdr";
+import type { SessionSyncProgress, SubagentOutput } from "../shared";
+import { SUBAGENT_TAIL_BYTES, subagentTranscriptOutput } from "./subagents";
 
 const FILES = String.raw`
-import base64, json, os, re, shutil, sys
+import base64, gzip, json, os, re, shutil, sys
 
-op, a = json.load(sys.stdin)
+op, a = json.loads(sys.stdin.buffer.readline())
 root = os.environ.get('CLAUDE_CONFIG_DIR') or os.path.expanduser('~/.claude')
 cwd = os.getcwd()
 projects = list(dict.fromkeys(os.path.join(root, 'projects', re.sub('[^a-zA-Z0-9]', '-', p))
@@ -19,6 +23,12 @@ def transcript(session):
         raise ValueError('Invalid session ID')
     candidates = [os.path.join(p, session + '.jsonl') for p in projects]
     return next((p for p in candidates if os.path.isfile(p)), candidates[0])
+
+def check_transcript(f, a):
+    stat = os.fstat(f.fileno())
+    if (str(stat.st_ino) != a['inode'] or stat.st_size < a['size'] or
+            (stat.st_size == a['size'] and stat.st_mtime_ns // 1000000 != a['mtime'])):
+        raise ValueError('远端会话在读取时发生变化，请刷新重试')
 
 def snapshot(p, limit):
     try:
@@ -51,10 +61,39 @@ if op == 'list':
             except FileNotFoundError:
                 pass
     result = {'cwd': cwd, 'items': list(items.values())}
-elif op == 'transcript':
+elif op in ('transcript', 'stream-transcript'):
     with open(transcript(a['id']), 'rb') as f:
+        check_transcript(f, a)
         f.seek(a['offset'])
-        result = base64.b64encode(f.read(a['length'])).decode()
+        remaining = a['length']
+        block_size = a.get('blockSize', remaining)
+        while remaining:
+            amount = min(block_size, remaining)
+            data = f.read(amount)
+            if len(data) != amount:
+                raise ValueError('远端会话在读取时发生变化，请刷新重试')
+            sys.stdout.buffer.write(gzip.compress(data, compresslevel=1))
+            remaining -= amount
+            if remaining:
+                sys.stdout.buffer.flush()
+                if sys.stdin.buffer.readline() != b'next\n':
+                    sys.exit(1)
+        check_transcript(f, a)
+    sys.exit(0)
+elif op == 'subagent-tail':
+    agent = a['agentId']
+    if not re.fullmatch('[a-zA-Z0-9-]{1,80}', agent):
+        raise ValueError('Invalid subagent ID')
+    folder = os.path.splitext(transcript(a['id']))[0]
+    p = os.path.join(folder, 'subagents', 'agent-' + agent + '.jsonl')
+    try:
+        with open(p, 'rb') as f:
+            start = max(0, os.fstat(f.fileno()).st_size - a['limit'])
+            f.seek(start)
+            data = f.read(a['limit'])
+            result = (data.split(b'\n', 1)[-1] if start else data).decode('utf-8', errors='replace')
+    except FileNotFoundError:
+        result = ''
 elif op == 'append':
     p = transcript(a['id'])
     if not a['create'] and not os.path.isfile(p):
@@ -104,20 +143,32 @@ print(json.dumps(result, ensure_ascii=False))
 `;
 
 interface Transcript { id: string; size: number; mtime: number; inode: string }
+interface CachedTranscript extends Transcript { localInode: number }
 export type RemoteSnapshot = { text: string | null } | { skipped: true };
+const TRANSCRIPT_CHUNK_BYTES = 3 << 20;
+const TRANSCRIPT_READ_CONCURRENCY = 3;
 
 export class RemoteWorkspace {
-  readonly mirrorDir = fs.mkdtempSync(path.join(os.tmpdir(), "claude-chat-remote-"));
+  readonly mirrorDir: string;
   readonly storageKey: string;
   private connection?: HerdrConnection;
   private syncing?: Promise<void>;
-  private readonly copies = new Map<string, Transcript>();
+  private progress: SessionSyncProgress = { phase: "idle" };
+  private onSyncProgress?: (progress: SessionSyncProgress) => void;
   private disposed = false;
   cwd: string;
 
-  constructor(readonly core: string, readonly machine: string, private readonly configuredCwd: string, readonly cli: string) {
+  constructor(
+    readonly core: string,
+    readonly machine: string,
+    private readonly configuredCwd: string,
+    readonly cli: string,
+    cacheRoot: string,
+  ) {
     this.cwd = configuredCwd;
     this.storageKey = createHash("sha256").update(JSON.stringify([machine, configuredCwd])).digest("hex").slice(0, 20);
+    this.mirrorDir = path.join(cacheRoot, "remote", this.storageKey, "transcripts");
+    fs.mkdirSync(this.mirrorDir, { recursive: true, mode: 0o700 });
   }
 
   spawn(options: SpawnOptions, onStderr: (text: string) => void): HerdrClaudeProcess {
@@ -125,6 +176,10 @@ export class RemoteWorkspace {
   }
 
   async exec(argv: string[], input?: string): Promise<string> {
+    return (await this.execBytes(argv, input)).toString("utf8");
+  }
+
+  private async execBytes(argv: string[], input?: string): Promise<Buffer> {
     const connection = this.connect();
     try {
       const result = await connection.request<{ code: number; stdout: string; stderr: string; truncated: boolean }>("machine.exec", {
@@ -134,7 +189,7 @@ export class RemoteWorkspace {
       if (result.code !== 0 || result.truncated) {
         throw new Error(Buffer.from(result.stderr, "base64").toString().trim() || "Herdr 远端命令未完成");
       }
-      return Buffer.from(result.stdout, "base64").toString("utf8");
+      return Buffer.from(result.stdout, "base64");
     } catch (error) {
       if (connection.failed && this.connection === connection) this.connection = undefined;
       throw error;
@@ -151,6 +206,14 @@ export class RemoteWorkspace {
       Object.assign(results, await this.call("snapshot", { paths: paths.slice(i, i + 2), limit }));
     }
     return results;
+  }
+
+  async readSubagentOutput(id: string, agentId: string): Promise<SubagentOutput> {
+    const tail = await this.call<string>("subagent-tail", { id, agentId, limit: SUBAGENT_TAIL_BYTES });
+    const records = tail.split("\n").flatMap((line) => {
+      try { return [JSON.parse(line)]; } catch { return []; }
+    });
+    return subagentTranscriptOutput(records);
   }
 
   writeFile(file: string, content: string | null): Promise<boolean> {
@@ -173,8 +236,9 @@ export class RemoteWorkspace {
 
   async delete(id: string): Promise<void> {
     await this.call("delete", { id });
-    this.copies.delete(id);
-    await fs.promises.rm(path.join(this.mirrorDir, `${id}.jsonl`), { force: true });
+    // A download started before the remote deletion may still be committing its local copy.
+    await this.syncing?.catch(() => undefined);
+    await this.removeCachedTranscript(id);
   }
 
   /** The SDK forks the parent chain with fresh UUIDs. Only its transcript adapter is remote. */
@@ -188,16 +252,34 @@ export class RemoteWorkspace {
     append: (key, entries) => this.append(key.sessionId, entries, true),
   };
 
-  sync(): Promise<void> {
-    if (this.syncing) return this.syncing;
-    this.syncing = this.syncFiles().finally(() => { this.syncing = undefined; });
+  sync(onProgress?: (progress: SessionSyncProgress) => void): Promise<void> {
+    if (onProgress) this.onSyncProgress = onProgress;
+    if (this.syncing) {
+      onProgress?.(this.progress);
+      return this.syncing;
+    }
+    this.setSyncProgress({ phase: "listing" });
+    this.syncing = this.syncFiles().then(
+      () => this.setSyncProgress({ phase: "idle" }),
+      (error) => {
+        this.setSyncProgress({ phase: "error" });
+        throw error;
+      },
+    ).finally(() => {
+      this.syncing = undefined;
+      this.onSyncProgress = undefined;
+    });
     return this.syncing;
+  }
+
+  private setSyncProgress(progress: SessionSyncProgress): void {
+    this.progress = progress;
+    if (!this.disposed) this.onSyncProgress?.(progress);
   }
 
   dispose(): void {
     this.disposed = true;
     this.connection?.dispose();
-    fs.rmSync(this.mirrorDir, { recursive: true, force: true });
   }
 
   private connect(): HerdrConnection {
@@ -207,8 +289,78 @@ export class RemoteWorkspace {
   }
 
   private async call<T>(operation: string, params: object): Promise<T> {
-    const output = await this.exec(["python3", "-c", FILES], JSON.stringify([operation, { ...params, cwd: this.configuredCwd }]));
-    return JSON.parse(output) as T;
+    const output = await this.execFiles(operation, params);
+    return JSON.parse(output.toString("utf8")) as T;
+  }
+
+  private execFiles(operation: string, params: object): Promise<Buffer> {
+    return this.execBytes(["python3", "-c", FILES], this.fileRequest(operation, params));
+  }
+
+  private fileRequest(operation: string, params: object): string {
+    return JSON.stringify([operation, { ...params, cwd: this.configuredCwd }]);
+  }
+
+  private async readTranscriptChunk(item: Transcript, offset: number, length: number): Promise<Buffer> {
+    const compressed = await this.execFiles("transcript", { ...item, offset, length });
+    const bytes = gunzipSync(compressed, { maxOutputLength: length });
+    if (bytes.length !== length) throw new Error("远端会话在读取时发生变化，请刷新重试");
+    return bytes;
+  }
+
+  private async streamTranscript(item: Transcript, offset: number, target: string, reportBytes: (bytes: number) => void): Promise<void> {
+    const length = item.size - offset;
+    const abort = new AbortController();
+    const process = new HerdrClaudeProcess(this.connect(), this.machine, this.cwd, "python3", {
+      args: ["python3", "-c", FILES], signal: abort.signal,
+    }, () => undefined);
+    const exit = new Promise<void>((resolve, reject) => {
+      process.once("error", reject);
+      process.once("exit", (code: number) => {
+        if (code === 0) resolve();
+        else reject(new Error(`Herdr 会话传输进程退出（${code}）`));
+      });
+    });
+    const idleTimer = setTimeout(() => abort.abort(), 30_000);
+    let received = 0;
+    let reported = 0;
+    let nextBlock = TRANSCRIPT_CHUNK_BYTES;
+    const meter = new Transform({
+      transform(chunk: Buffer, _encoding, callback) {
+        received += chunk.length;
+        if (received > length) {
+          callback(new Error("远端会话输出超过预期长度"));
+          return;
+        }
+        idleTimer.refresh();
+        if (received - reported >= (512 << 10)) {
+          reportBytes(received - reported);
+          reported = received;
+        }
+        if (received === length) process.stdin.end();
+        else if (received >= nextBlock) {
+          // Bound the data queued in the terminal channel while disk writes catch up.
+          process.stdin.write("next\n");
+          nextBlock += TRANSCRIPT_CHUNK_BYTES;
+        }
+        callback(null, chunk);
+      },
+    });
+    const writing = pipeline(process.stdout, createGunzip(), meter, fs.createWriteStream(target, { flags: "a" }), { signal: abort.signal });
+    const transfer = Promise.all([writing, exit]);
+    try {
+      process.stdin.write(this.fileRequest("stream-transcript", {
+        ...item, offset, length, blockSize: TRANSCRIPT_CHUNK_BYTES,
+      }) + "\n");
+      await transfer;
+      if (received !== length) throw new Error("远端会话在读取时发生变化，请刷新重试");
+      reportBytes(received - reported);
+    } finally {
+      clearTimeout(idleTimer);
+      abort.abort();
+      // Close the writer before the caller can truncate the staging file and retry.
+      await writing.catch(() => undefined);
+    }
   }
 
   private async append(id: string, entries: unknown[], create: boolean): Promise<void> {
@@ -220,36 +372,110 @@ export class RemoteWorkspace {
     }
   }
 
+  private async readCachedTranscript(id: string): Promise<CachedTranscript | undefined> {
+    const file = path.join(this.mirrorDir, `${id}.jsonl`);
+    try {
+      const [metadata, stat] = await Promise.all([
+        fs.promises.readFile(file + ".meta", "utf8"),
+        fs.promises.stat(file),
+      ]);
+      const cached = JSON.parse(metadata) as CachedTranscript;
+      // A crash or a concurrent refresh can leave metadata from a different snapshot.
+      if (cached.id === id && cached.localInode === stat.ino && cached.size === stat.size &&
+          cached.mtime === Math.round(stat.mtimeMs) && typeof cached.inode === "string") return cached;
+    } catch {
+      // Refresh files with missing or invalid cache metadata in full.
+    }
+  }
+
+  private async removeCachedTranscript(id: string): Promise<void> {
+    const file = path.join(this.mirrorDir, `${id}.jsonl`);
+    await Promise.all([
+      fs.promises.rm(file, { force: true }),
+      fs.promises.rm(file + ".meta", { force: true }),
+    ]);
+  }
+
   private async syncFiles(): Promise<void> {
+    const cachedIds = new Set<string>();
+    for (const name of await fs.promises.readdir(this.mirrorDir)) {
+      const match = /^([a-zA-Z0-9-]+)\.jsonl(?:\.meta)?$/.exec(name);
+      if (match) cachedIds.add(match[1]);
+    }
     const { cwd, items } = await this.call<{ cwd: string; items: Transcript[] }>("list", {});
     this.cwd = cwd;
     const seen = new Set(items.map((item) => item.id));
+    const downloads: { item: Transcript; start: number; localInode?: number }[] = [];
     for (const item of items) {
-      if (this.disposed) return;
-      const previous = this.copies.get(item.id);
+      const previous = await this.readCachedTranscript(item.id);
       if (previous?.mtime === item.mtime && previous.size === item.size && previous.inode === item.inode) continue;
-      const file = path.join(this.mirrorDir, `${item.id}.jsonl`);
-      const tmp = file + ".partial";
-      // CLI transcripts are append-only during a turn; a replaced inode or a
-      // shrink starts from byte zero. The prior snapshot stays readable until done.
-      let offset = previous?.inode === item.inode && previous.size < item.size ? previous.size : 0;
-      if (offset) await fs.promises.copyFile(file, tmp);
-      else await fs.promises.writeFile(tmp, "", { mode: 0o600 });
-      while (offset < item.size) {
-        const length = Math.min(3 << 20, item.size - offset);
-        const bytes = Buffer.from(await this.call<string>("transcript", { id: item.id, offset, length }), "base64");
-        if (bytes.length !== length) throw new Error("远端会话在读取时发生变化，请刷新重试");
-        await fs.promises.appendFile(tmp, bytes);
-        offset += length;
-      }
-      await fs.promises.utimes(tmp, new Date(item.mtime), new Date(item.mtime));
-      await fs.promises.rename(tmp, file);
-      this.copies.set(item.id, item);
+      // CLI transcripts grow by appending during a turn. Replaced or shrunk transcripts are read in full.
+      const start = previous?.inode === item.inode && previous.size < item.size ? previous.size : 0;
+      downloads.push({ item, start, localInode: previous?.localInode });
     }
-    for (const id of this.copies.keys()) {
-      if (seen.has(id)) continue;
-      await fs.promises.rm(path.join(this.mirrorDir, `${id}.jsonl`), { force: true });
-      this.copies.delete(id);
+    const totalBytes = downloads.reduce((sum, { item, start }) => sum + item.size - start, 0);
+    let receivedBytes = 0;
+    const reportBytes = (bytes: number) => {
+      receivedBytes += bytes;
+      this.setSyncProgress({ phase: "downloading", receivedBytes, totalBytes });
+    };
+    if (totalBytes > 0) this.setSyncProgress({ phase: "downloading", receivedBytes, totalBytes });
+    for (const { item, start, localInode } of downloads) {
+      if (this.disposed) return;
+      const file = path.join(this.mirrorDir, `${item.id}.jsonl`);
+      const tmp = `${file}.${randomUUID()}.partial`;
+      const tmpMetadata = tmp + ".meta";
+      try {
+        if (start) {
+          await fs.promises.copyFile(file, tmp, fs.constants.COPYFILE_FICLONE);
+          const source = await fs.promises.stat(file);
+          if (source.ino !== localInode || source.size !== start) throw new Error("本机会话缓存已更新，请重试同步");
+        } else {
+          await fs.promises.writeFile(tmp, "", { mode: 0o600 });
+        }
+        let offset = start;
+        if (item.size - start > TRANSCRIPT_CHUNK_BYTES * TRANSCRIPT_READ_CONCURRENCY) {
+          const receivedBefore = receivedBytes;
+          try {
+            await this.streamTranscript(item, start, tmp, reportBytes);
+            offset = item.size;
+          } catch {
+            if (this.disposed) return;
+            await fs.promises.truncate(tmp, start);
+            reportBytes(receivedBefore - receivedBytes);
+          }
+        }
+        while (offset < item.size) {
+          const reads: Promise<Buffer>[] = [];
+          while (offset < item.size && reads.length < TRANSCRIPT_READ_CONCURRENCY) {
+            const length = Math.min(TRANSCRIPT_CHUNK_BYTES, item.size - offset);
+            reads.push(this.readTranscriptChunk(item, offset, length));
+            offset += length;
+          }
+          // Finish outstanding reads before a retry and write the parts in file order.
+          const chunks = await Promise.allSettled(reads);
+          if (this.disposed) return;
+          for (const chunk of chunks) {
+            if (chunk.status === "rejected") throw chunk.reason;
+            await fs.promises.appendFile(tmp, chunk.value);
+            reportBytes(chunk.value.length);
+          }
+        }
+        await fs.promises.utimes(tmp, new Date(item.mtime), new Date(item.mtime));
+        const { ino } = await fs.promises.stat(tmp);
+        const metadata: CachedTranscript = { ...item, localInode: ino };
+        await fs.promises.writeFile(tmpMetadata, JSON.stringify(metadata), { mode: 0o600 });
+        await fs.promises.rename(tmp, file);
+        await fs.promises.rename(tmpMetadata, file + ".meta");
+      } finally {
+        await Promise.all([
+          fs.promises.rm(tmp, { force: true }),
+          fs.promises.rm(tmpMetadata, { force: true }),
+        ]);
+      }
+    }
+    for (const id of cachedIds) {
+      if (!seen.has(id)) await this.removeCachedTranscript(id);
     }
   }
 }

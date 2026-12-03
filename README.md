@@ -63,7 +63,6 @@ code --install-extension release/claude-chat.vsix --force
 
 ### 扩展能力
 
-- **QQ 机器人**：接入 QQ 开放平台，手机上发消息即可远程操控 Claude。白名单授权 + 配对模式；支持 `/help` `/status` `/usage` `/model` `/effort` `/compact` `/clear` `/stop`。多窗口自动选主，全局只保持一个机器人连接
 - **远端 Claude CLI** 可通过侧栏顶部的设置齿轮填写 Herdr 已连接的机器。更改后重新加载窗口，继续在原聊天面板使用。
 - **任务推送**：长任务跑完向 webhook（飞书 / 企微 / 钉钉群机器人）推通知，耗时超过阈值即推；Claude 停下来等你输入（工具授权 / 选项提问）且你离开超过同一阈值时，也推一条「等你输入」提醒（后台会话同样生效）。标题栏铃铛或命令 `Claude: 任务推送配置` 打开配置页，可发测试消息
 - **插件更新**：每 3 小时自动检测新版本，侧边栏亮起「发现新版本 · 点击更新」横幅，一键下载安装；也可命令面板 `Claude: 检查更新`
@@ -102,7 +101,7 @@ code --install-extension release/claude-chat.vsix --force
 
 ### 命令面板
 
-`Claude: 打开新会话` · `Claude: 在编辑器右侧打开` · `Claude: 检查更新` · `Claude: 远端 Claude 设置` · `Claude: QQ 机器人配置` · `Claude: 任务推送配置` · `Claude: 打开日志文件夹` · `Claude: 重新打开刚关闭的会话`
+`Claude: 打开新会话` · `Claude: 在编辑器右侧打开` · `Claude: 检查更新` · `Claude: 远端 Claude 设置` · `Claude: 任务推送配置` · `Claude: 打开日志文件夹` · `Claude: 重新打开刚关闭的会话`
 
 ## 配置项
 
@@ -122,7 +121,6 @@ code --install-extension release/claude-chat.vsix --force
 | `claudeChat.prewarmCache` | 大会话打开时预热 prompt cache（耗 token） | `true` |
 | `claudeChat.prewarmMaxSizeMB` | 超过此大小不再预热，改为建议压缩；`0` 表示不限制 | `12` |
 | `claudeChat.turnStallTimeoutSec` | 一轮对话允许的最大完全静默秒数，超时判定卡死并自愈 | `720` |
-| `claudeChat.qqBotPermissionMode` | QQ 机器人专用会话的权限模式 | `acceptEdits` |
 | `claudeChat.notifyWebhook` | 任务推送的 webhook（完成 + 等待输入提醒），留空关闭 | `""` |
 | `claudeChat.notifyMinDurationSec` | 任务时长达到该秒数才推完成通知；等待输入提醒同用此阈值 | `60` |
 
@@ -154,7 +152,6 @@ code --install-extension release/claude-chat.vsix --force
 - **其它入口发出的轮次没有文件快照**：官方插件、其它窗口发出的轮次只有合成还原点，能回退对话但不能回滚文件
 - **Bash 改文件的识别是启发式的**：`python -c "open(...,'w')"`、循环里的变量路径等静态解析不了的会漏，漏了只是不进「已更改文件」，不会误伤
 - `acceptEdits` / `bypassPermissions` 模式下 CLI 自动应用编辑不再询问，不弹待确认区（文件仍会被快照，可还原）
-- **QQ 机器人的工具请求一律自动放行**（远程无法逐条确认），白名单是唯一的安全边界；只想让它读代码可把 `qqBotPermissionMode` 设为 `plan`
 - 超大会话（>10MB）受 CLI 自身限制，`--resume` 会很慢甚至卡住，请及时 `/compact`
 - 行内补全（Ghost text）按需不做
 
@@ -169,9 +166,7 @@ src/
     process.ts            ClaudeProcess：官方 Agent SDK 对接（进程、事件翻译、权限）
     session.ts            SessionStore：读写 CLI 的 .jsonl 会话记录
   panel/
-    chatViewProvider.ts   核心：进程池 / 会话 / 预热 / 看门狗 / 侧边栏 / QQ / 推送
-  qq/
-    bot.ts                QQ 开放平台机器人（WebSocket，零依赖）
+    chatViewProvider.ts   核心：进程池 / 会话 / 预热 / 看门狗 / 侧边栏 / 推送
   webview/
     main.ts               前端：流式 Markdown、工具卡片、待确认区、搜索、引用链接校验
 media/

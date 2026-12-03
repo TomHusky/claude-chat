@@ -116,22 +116,8 @@ const ORIG_SCHEME = "claude-orig";
 const REMOTE_FILE_SCHEME = "claude-remote";
 /** workspaceState key: id of the last active session (restored on open). */
 const LAST_SESSION_KEY = "claudeChat.lastSession";
-const FOLDER_SYNC_TASK = "同步两台 Mac";
+const FOLDER_SYNC_TASK = "git暂存同步";
 const FOLDER_SYNC_SOURCE = "ClaudeCopilot";
-
-// Keep the lock across exec so another VS Code window cannot run the same sync.
-const SYNC_WITH_LOCK = `
-import fcntl, os, sys
-command, lock_path = sys.argv[1:]
-fd = os.open(lock_path, os.O_CREAT | os.O_RDWR, 0o600)
-try:
-    fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-except BlockingIOError:
-    print('另一个 VS Code 窗口正在同步两台 Mac。')
-    sys.exit(75)
-os.set_inheritable(fd, True)
-os.execv(command, [command])
-`;
 
 /** Everything that belongs to one chat tab: its own panel, process, transcript
  *  position, checkpoints. Each session lives in its OWN editor tab and its OWN
@@ -1268,33 +1254,34 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
   }
 
   private reportFolderSync(exitCode: number | undefined): void {
-    if (exitCode === 0) void vscode.window.showInformationMessage("两台 Mac 文件同步完成。");
-    else if (exitCode === 2) void vscode.window.showWarningMessage("文件同步结束，有冲突或跳过项。详情见任务终端。");
-    else if (exitCode === 75) void vscode.window.showWarningMessage("另一个 VS Code 窗口正在同步两台 Mac。");
-    else if (exitCode !== undefined) void vscode.window.showErrorMessage("文件同步未完成。详情见任务终端。");
+    if (exitCode === 0) void vscode.window.showInformationMessage("git暂存同步完成。");
+    else if (exitCode === 2) void vscode.window.showWarningMessage("部分仓库未同步。原因和备份位置见任务终端。");
+    else if (exitCode === 75) void vscode.window.showWarningMessage("已有双机文件同步任务正在运行。");
+    else if (exitCode !== undefined) void vscode.window.showErrorMessage("git暂存同步未完成。详情见任务终端。");
   }
 
   private async syncFolders(): Promise<void> {
     if (!this.canSyncFolders || this.folderSyncRunning) return;
-    const home = os.homedir();
-    const command = path.join(home, ".local", "bin", "git-folder-sync");
-    if (!fs.existsSync(command)) {
-      void vscode.window.showErrorMessage(`找不到文件同步命令 ${command}。`);
-      return;
-    }
     this.setFolderSyncRunning(true);
     try {
-      const lockPath = path.join(home, ".claude-chat", "folder-sync.lock");
-      fs.mkdirSync(path.dirname(lockPath), { recursive: true });
+      const action = await vscode.window.showWarningMessage(
+        "从远端 Mac 同步 Git 状态到本机？",
+        { modal: true, detail: "将以远端 project、lwj 下的仓库为准，覆盖本机对应仓库的分支、暂存区和工作文件，包括本机独有的未忽略文件。被覆盖或移除的内容会备份，路径见任务终端。" },
+        "开始同步",
+      );
+      if (action !== "开始同步") {
+        this.setFolderSyncRunning(false);
+        return;
+      }
       const task = new vscode.Task(
         { type: "process" }, vscode.TaskScope.Workspace, FOLDER_SYNC_TASK, FOLDER_SYNC_SOURCE,
-        new vscode.ProcessExecution("/usr/bin/python3", ["-c", SYNC_WITH_LOCK, command, lockPath], { cwd: home }),
+        new vscode.ProcessExecution("/usr/bin/python3", ["-u", this.context.asAbsolutePath("resources/git_stage_sync.py")], { cwd: os.homedir() }),
       );
       task.presentationOptions = { reveal: vscode.TaskRevealKind.Always, panel: vscode.TaskPanelKind.Dedicated, clear: true, echo: false, showReuseMessage: false };
       await vscode.tasks.executeTask(task);
     } catch (error) {
       this.setFolderSyncRunning(false);
-      void vscode.window.showErrorMessage(`无法启动文件同步。${error instanceof Error ? error.message : String(error)}`);
+      void vscode.window.showErrorMessage(`无法启动 git暂存同步。${error instanceof Error ? error.message : String(error)}`);
     }
   }
 
@@ -4939,7 +4926,7 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
         <div class="composer-bottom">
           <div class="composer-tools">
             <button id="btn-attach-file" class="composer-btn" title="附加文件/目录到会话">${ICONS.attach}</button>
-            ${this.canSyncFolders ? `<button id="btn-sync-folders" class="composer-pick folder-sync-btn" aria-label="从远端同步到本机" title="从远端 Mac 单向拉取 project 和 lwj 到本机"><span class="pick-emoji" aria-hidden="true">${ICONS.update}</span><span class="pick-label">双机同步</span></button>` : ""}
+            ${this.canSyncFolders ? `<button id="btn-sync-folders" class="composer-pick folder-sync-btn" aria-label="git暂存同步" title="以远端 Mac 为准，同步 project 和 lwj 仓库的分支、暂存区和工作区到本机"><span class="pick-emoji" aria-hidden="true">${ICONS.update}</span><span class="pick-label">git暂存同步</span></button>` : ""}
             <span class="composer-sep"></span>
             <button id="model-trigger" class="composer-pick" title="选择模型"><span class="pick-emoji">${ICONS.model}</span><span id="model-label" class="pick-label">默认模型</span><span class="pick-caret">${ICONS.chevron}</span></button>
             <button id="mode-trigger" class="composer-pick" title="选择模式"><span id="mode-icon" class="pick-emoji"></span><span id="mode-label" class="pick-label"></span><span class="pick-caret">${ICONS.chevron}</span></button>

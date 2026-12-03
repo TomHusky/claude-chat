@@ -994,7 +994,7 @@ window.addEventListener("message", (ev: MessageEvent<ToWebview>) => {
       if (folderSyncBtn && folderSyncLabel) {
         folderSyncBtn.disabled = m.running;
         folderSyncBtn.setAttribute("aria-busy", String(m.running));
-        folderSyncLabel.textContent = m.running ? "同步中…" : "双机同步";
+        folderSyncLabel.textContent = m.running ? "同步中…" : "git暂存同步";
         refitComposer();
       }
       break;

@@ -78,7 +78,7 @@ export function activate(context: vscode.ExtensionContext): void {
     // 真正的"下载并安装"确认统一由点击横幅触发，避免同时冒出两个入口。
     vscode.commands.registerCommand("claude-chat.checkUpdate", () => provider.checkForUpdate(true, false)),
     vscode.commands.registerCommand("claude-chat.remoteConfig", () => vscode.commands.executeCommand("workbench.action.openGlobalSettings", {
-      query: "@id:claudeChat.remoteClaudeMachine,claudeChat.remoteClaudeCwd,claudeChat.remoteClaudePath,claudeChat.herdrCorePath",
+      query: "@id:claudeChat.remoteClaudeEnabled,claudeChat.remoteClaudeSshHost,claudeChat.remoteClaudeCwd,claudeChat.remoteClaudePath",
       jsonEditor: false,
     })),
     vscode.commands.registerCommand("claude-chat.notifyConfig", () => provider.showNotifyConfig()),
@@ -95,6 +95,18 @@ export function activate(context: vscode.ExtensionContext): void {
     // (openInEditor would resurrect the last session).
     vscode.commands.registerCommand("claude-chat.open", () => provider.newSession()),
   );
+
+  let reloadPromptVisible = false;
+  context.subscriptions.push(vscode.workspace.onDidChangeConfiguration(async (event) => {
+    if (reloadPromptVisible || !event.affectsConfiguration("claudeChat.remoteClaudeEnabled")) return;
+    reloadPromptVisible = true;
+    try {
+      const choice = await vscode.window.showInformationMessage("重新加载窗口后，Claude 会按新的远程开关运行。", "重新加载");
+      if (choice === "重新加载") await vscode.commands.executeCommand("workbench.action.reloadWindow");
+    } finally {
+      reloadPromptVisible = false;
+    }
+  }));
 
   // Auto-check for updates: once shortly after startup, then every 3 hours —
   // a window left open for days would otherwise never see a new build (the

@@ -63,7 +63,7 @@ code --install-extension release/claude-chat.vsix --force
 
 ### 扩展能力
 
-- **远端 Claude CLI** 可通过侧栏顶部的设置齿轮填写 Herdr 已连接的机器。更改后重新加载窗口，继续在原聊天面板使用。
+- **远端 Claude CLI**：通过 macOS 或 Windows 的系统 SSH 客户端连接远端机器，继续使用原聊天面板。
 - **任务推送**：长任务跑完向 webhook（飞书 / 企微 / 钉钉群机器人）推通知，耗时超过阈值即推；Claude 停下来等你输入（工具授权 / 选项提问）且你离开超过同一阈值时，也推一条「等你输入」提醒（后台会话同样生效）。标题栏铃铛或命令 `Claude: 任务推送配置` 打开配置页，可发测试消息
 - **插件更新**：每 3 小时自动检测新版本，侧边栏亮起「发现新版本 · 点击更新」横幅，一键下载安装；也可命令面板 `Claude: 检查更新`
 
@@ -106,6 +106,8 @@ code --install-extension release/claude-chat.vsix --force
 ## 配置项
 
 设置 → 搜索 "Claude Chat"。
+
+要使用远端 Claude，先在系统终端用 `ssh` 连接目标账号并确认主机指纹。确认密钥或 SSH Agent 可以登录，远端有已登录的 Claude CLI 和 `python3`。在 ClaudeCopilot 侧栏齿轮里填写 SSH 主机（`user@host` 或 SSH 配置中的 `Host` 别名）和远端工作目录，打开「启用远程 Claude」并重载窗口。关闭开关并重载后，插件会使用本机 CLI 和本机会话。
 
 | 配置 | 说明 | 默认 |
 | --- | --- | --- |

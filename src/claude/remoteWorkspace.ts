@@ -1,11 +1,12 @@
 import * as fs from "node:fs";
 import * as path from "node:path";
+import { execFile, spawn, type ChildProcess } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
 import { Transform } from "node:stream";
 import { pipeline } from "node:stream/promises";
 import { createGunzip, gunzipSync } from "node:zlib";
 import type { SessionKey, SessionStore as SDKSessionStore, SpawnOptions } from "@anthropic-ai/claude-agent-sdk" with { "resolution-mode": "import" };
-import { HerdrClaudeProcess, HerdrConnection, remoteLoginCommand } from "./herdr";
+import { sshArgs, startSshClaude, systemSshPath } from "./ssh";
 import type { SessionSyncProgress, SubagentOutput } from "../shared";
 import { SUBAGENT_TAIL_BYTES, subagentTranscriptOutput } from "./subagents";
 
@@ -151,7 +152,8 @@ const TRANSCRIPT_READ_CONCURRENCY = 3;
 export class RemoteWorkspace {
   readonly mirrorDir: string;
   readonly storageKey: string;
-  private connection?: HerdrConnection;
+  readonly sshPath = systemSshPath();
+  private readonly commands = new Set<ChildProcess>();
   private syncing?: Promise<void>;
   private progress: SessionSyncProgress = { phase: "idle" };
   private onSyncProgress?: (progress: SessionSyncProgress) => void;
@@ -159,41 +161,49 @@ export class RemoteWorkspace {
   cwd: string;
 
   constructor(
-    readonly core: string,
-    readonly machine: string,
+    readonly host: string,
     private readonly configuredCwd: string,
     readonly cli: string,
     cacheRoot: string,
   ) {
     this.cwd = configuredCwd;
-    this.storageKey = createHash("sha256").update(JSON.stringify([machine, configuredCwd])).digest("hex").slice(0, 20);
+    this.storageKey = createHash("sha256").update(JSON.stringify(["ssh", host, configuredCwd])).digest("hex").slice(0, 20);
     this.mirrorDir = path.join(cacheRoot, "remote", this.storageKey, "transcripts");
     fs.mkdirSync(this.mirrorDir, { recursive: true, mode: 0o700 });
   }
 
-  spawn(options: SpawnOptions, onStderr: (text: string) => void): HerdrClaudeProcess {
-    return new HerdrClaudeProcess(this.connect(), this.machine, this.cwd, this.cli, options, onStderr);
+  spawn(options: SpawnOptions, onStderr: (text: string) => void) {
+    if (this.disposed) throw new Error("远端工作区已关闭");
+    // The SDK prepends the script path when it uses a Node executable.
+    const args = options.command === this.cli ? options.args : options.args.slice(1);
+    return startSshClaude(this.sshPath, this.host, this.cwd, this.claudeArgs(args), options.signal, onStderr);
   }
 
-  async exec(argv: string[], input?: string): Promise<string> {
-    return (await this.execBytes(argv, input)).toString("utf8");
+  async execClaude(args: string[], input: string): Promise<string> {
+    return (await this.execBytes(this.claudeArgs(args), input)).toString("utf8");
   }
 
-  private async execBytes(argv: string[], input?: string): Promise<Buffer> {
-    const connection = this.connect();
-    try {
-      const result = await connection.request<{ code: number; stdout: string; stderr: string; truncated: boolean }>("machine.exec", {
-        on: this.machine, cwd: this.cwd || null, argv: remoteLoginCommand(argv), timeout: 25,
-        input: input === undefined ? undefined : Buffer.from(input).toString("base64"),
+  private claudeArgs(args: string[]): string[] {
+    if (/\.(?:js|mjs|tsx|ts|jsx)$/.test(this.cli)) return ["node", this.cli, ...args];
+    return [this.cli, ...args];
+  }
+
+  private async execBytes(argv: string[], input: string): Promise<Buffer> {
+    const args = this.commandArgs(argv);
+    return new Promise((resolve, reject) => {
+      const child = execFile(this.sshPath, args, {
+        encoding: "buffer", windowsHide: true, timeout: 25_000, maxBuffer: 32 << 20,
+      }, (error, stdout, stderr) => {
+        if (error) {
+          const detail = stderr.toString("utf8").trim().slice(-2000);
+          reject(new Error(detail || (error.killed ? "SSH 远端命令超时或已停止" : `SSH 远端命令未完成（${error.code ?? "未知错误"}）`)));
+        } else {
+          resolve(stdout);
+        }
       });
-      if (result.code !== 0 || result.truncated) {
-        throw new Error(Buffer.from(result.stderr, "base64").toString().trim() || "Herdr 远端命令未完成");
-      }
-      return Buffer.from(result.stdout, "base64");
-    } catch (error) {
-      if (connection.failed && this.connection === connection) this.connection = undefined;
-      throw error;
-    }
+      this.trackCommand(child);
+      child.stdin?.end(input);
+    });
   }
 
   resolve(paths: string[]): Promise<Record<string, string | null>> {
@@ -220,11 +230,8 @@ export class RemoteWorkspace {
     return this.call("write", { path: file, content });
   }
 
-  async showTerminal(code: string): Promise<string> {
-    const terminal = await this.connect().request<{ address: string }>("terminal.run", {
-      on: this.machine, cwd: this.cwd, argv: ["/bin/sh", "-lc", code], no_parent: true,
-    });
-    return terminal.address;
+  terminalArgs(code: string): string[] {
+    return this.commandArgs(["/bin/sh", "-lc", code], true);
   }
 
   async rename(id: string, title: string): Promise<void> {
@@ -279,13 +286,18 @@ export class RemoteWorkspace {
 
   dispose(): void {
     this.disposed = true;
-    this.connection?.dispose();
+    for (const child of this.commands) child.kill();
   }
 
-  private connect(): HerdrConnection {
+  private commandArgs(argv: string[], terminal = false): string[] {
     if (this.disposed) throw new Error("远端工作区已关闭");
-    if (!this.connection || this.connection.failed) this.connection = new HerdrConnection(this.core);
-    return this.connection;
+    return sshArgs(this.host, this.cwd, argv, terminal);
+  }
+
+  private trackCommand(child: ChildProcess): void {
+    this.commands.add(child);
+    child.once("close", () => this.commands.delete(child));
+    child.stdin?.on("error", () => { /* The process exit reports the command failure. */ });
   }
 
   private async call<T>(operation: string, params: object): Promise<T> {
@@ -311,14 +323,17 @@ export class RemoteWorkspace {
   private async streamTranscript(item: Transcript, offset: number, target: string, reportBytes: (bytes: number) => void): Promise<void> {
     const length = item.size - offset;
     const abort = new AbortController();
-    const process = new HerdrClaudeProcess(this.connect(), this.machine, this.cwd, "python3", {
-      args: ["python3", "-c", FILES], signal: abort.signal,
-    }, () => undefined);
+    const process = spawn(this.sshPath, this.commandArgs(["python3", "-c", FILES]), {
+      stdio: ["pipe", "pipe", "pipe"], windowsHide: true, signal: abort.signal,
+    });
+    this.trackCommand(process);
+    let stderr = "";
+    process.stderr.setEncoding("utf8").on("data", (text: string) => { stderr = (stderr + text).slice(-2000); });
     const exit = new Promise<void>((resolve, reject) => {
       process.once("error", reject);
-      process.once("exit", (code: number) => {
+      process.once("close", (code) => {
         if (code === 0) resolve();
-        else reject(new Error(`Herdr 会话传输进程退出（${code}）`));
+        else reject(new Error(stderr.trim() || `SSH 会话传输进程退出（${code}）`));
       });
     });
     const idleTimer = setTimeout(() => abort.abort(), 30_000);
@@ -339,7 +354,7 @@ export class RemoteWorkspace {
         }
         if (received === length) process.stdin.end();
         else if (received >= nextBlock) {
-          // Bound the data queued in the terminal channel while disk writes catch up.
+          // Bound the data in flight while disk writes catch up.
           process.stdin.write("next\n");
           nextBlock += TRANSCRIPT_CHUNK_BYTES;
         }

@@ -150,6 +150,10 @@ export class ClaudeProcess {
       // 没起来的实例必须自称已退出，否则调用方拿它当活对象用（发消息、等退出）
       // 会静默失败。
       this.exited = true;
+      const stderr = this.stderrTail.trim();
+      if (this.opts.spawnRemote && stderr) {
+        throw new Error(`${err instanceof Error ? err.message : String(err)}\n${stderr.slice(-1000)}`);
+      }
       throw err;
     }
   }

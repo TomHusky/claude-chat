@@ -8,7 +8,6 @@ import { randomUUID } from "node:crypto";
 import { ClaudeProcess, PermissionRequest } from "../claude/process";
 import { SessionStore } from "../claude/session";
 import { RemoteWorkspace } from "../claude/remoteWorkspace";
-import { resolveHerdrCore } from "../claude/herdr";
 import { CheckpointManager, MAX_SNAPSHOT_BYTES, shortLabel } from "../checkpoints";
 import { ChangedFile, CheckpointSummary, contextWindowFor, CTX_OPEN, CTX_CLOSE, FromWebview, ICONS, isSubagentId, SessionSummary, SessionSyncProgress, ToWebview } from "../shared";
 
@@ -275,11 +274,10 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
     private readonly output: vscode.OutputChannel,
   ) {
     const config = this.config();
-    const machine = config.get("remoteClaudeMachine", "").trim();
     this.localStore = new SessionStore(this.cwd());
-    if (machine) {
+    if (config.get("remoteClaudeEnabled", false)) {
       this.remote = new RemoteWorkspace(
-        resolveHerdrCore(config.get("herdrCorePath", "").trim()), machine,
+        config.get("remoteClaudeSshHost", "").trim(),
         config.get("remoteClaudeCwd", "").trim(), config.get("remoteClaudePath", "claude").trim() || "claude",
         context.storageUri?.fsPath ?? context.globalStorageUri.fsPath,
       );
@@ -312,8 +310,12 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
       vscode.workspace.registerTextDocumentContentProvider(REMOTE_FILE_SCHEME, {
         onDidChange: origChanged.event,
         provideTextDocumentContent: async (uri) => {
-          const values = await this.remote?.snapshot([uri.path], 2 * MAX_SNAPSHOT_BYTES);
-          const value = values?.[uri.path];
+          const remote = this.remote;
+          if (!remote || uri.authority !== remote.storageKey) {
+            throw new Error("此文件来自另一个工作区。请在当前会话中重新打开文件。");
+          }
+          const values = await remote.snapshot([uri.path], 2 * MAX_SNAPSHOT_BYTES);
+          const value = values[uri.path];
           if (!value || !("text" in value) || value.text === null) throw new Error(`无法读取远端文本文件：${uri.path}`);
           return value.text;
         },
@@ -1183,8 +1185,12 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
         }
         case "runInTerminal":
           if (this.remote) {
-            const address = await this.remote.showTerminal(m.code);
-            vscode.window.createTerminal({ name: `Claude · ${this.remote.machine}`, shellPath: this.remote.core, shellArgs: ["attach", address], isTransient: true }).show();
+            vscode.window.createTerminal({
+              name: `Claude · ${this.remote.host}`,
+              shellPath: this.remote.sshPath,
+              shellArgs: this.remote.terminalArgs(m.code),
+              isTransient: true,
+            }).show();
           } else this.runInTerminal(m.code);
           break;
         case "openFile":
@@ -2055,7 +2061,7 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
     const remote = this.remote;
     if (remote && !remote.cwd) {
       try { await remote.sync(); } catch (err) {
-        this.post(ctx, { kind: "error", message: `无法连接 Herdr 远端 ${remote.machine}：${String(err)}` });
+        this.post(ctx, { kind: "error", message: `无法通过 SSH 连接 ${remote.host || "远端 Claude"}：${String(err)}` });
         return undefined;
       }
     }
@@ -2107,7 +2113,7 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
         ? `\n请检查设置 claudeChat.claudePath，或确认 \`claude\` 在 PATH 中（终端里 \`claude --version\` 能跑通）。`
         : "";
       this.post(ctx, { kind: "error", message: remote
-        ? `初始化远端 Claude (${remote.machine}) 失败：${raw}\n请确认 Herdr 已连接，且远端 CLI 路径和工作目录正确。`
+        ? `初始化远端 Claude (${remote.host}) 失败：${raw}\n请检查 SSH 登录、远端 CLI 路径和工作目录。`
         : `初始化 claude 失败: ${raw}${hint}` });
       ctx.proc = undefined;
       // A brand-new tab minted this sessionId but the CLI never created the
@@ -2877,7 +2883,7 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
     const args = ["-p", "--no-session-persistence", "--input-format", "stream-json", "--output-format", "stream-json", "--verbose"];
     const input = JSON.stringify({ type: "user", message: { role: "user", content: [{ type: "text", text: "/usage" }] } }) + "\n";
     if (this.remote) {
-      void this.remote.exec([this.remote.cli, ...args], input).then(finish, () => finish(""));
+      void this.remote.execClaude(args, input).then(finish, () => finish(""));
       return;
     }
     try {
@@ -3296,7 +3302,7 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
   }
 
   private workspaceFileUri(absPath: string): vscode.Uri {
-    return this.remote ? vscode.Uri.from({ scheme: REMOTE_FILE_SCHEME, authority: this.remote.machine, path: absPath }) : vscode.Uri.file(absPath);
+    return this.remote ? vscode.Uri.from({ scheme: REMOTE_FILE_SCHEME, authority: this.remote.storageKey, path: absPath }) : vscode.Uri.file(absPath);
   }
 
   /** Jump to a code symbol's definition (class / method / enum …) by name.

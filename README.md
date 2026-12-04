@@ -107,7 +107,11 @@ code --install-extension release/claude-chat.vsix --force
 
 设置 → 搜索 "Claude Chat"。
 
-要使用远端 Claude，先在系统终端用 `ssh` 连接目标账号并确认主机指纹。确认密钥或 SSH Agent 可以登录，远端有已登录的 Claude CLI 和 `python3`。在 ClaudeCopilot 侧栏齿轮里填写 SSH 主机（`user@host` 或 SSH 配置中的 `Host` 别名）和远端工作目录，打开「启用远程 Claude」并重载窗口。关闭开关并重载后，插件会使用本机 CLI 和本机会话。
+远端机器需要启用 SSH、安装 `python3`，并登录 Claude CLI。
+
+1. 在 ClaudeCopilot 侧栏点齿轮，选择「SSH 一键授权」。已有 SSH 主机设置时会直接使用，也可以按提示填写 `user@host` 或 SSH 配置中的 `Host` 别名。
+2. 如果 SSH 已能免密登录，插件会直接提示验证成功。首次授权时，在 VS Code 终端按系统 SSH 提示核对主机指纹、登录远端账号。插件使用本机 SSH 配置的公钥；缺少默认密钥时会创建 Ed25519 密钥，然后将公钥添加到远端账号的 `~/.ssh/authorized_keys`，再验证免密登录。私钥设有口令时，需要先将它加入 SSH Agent。
+3. 回到齿轮的「连接设置」，填写远端工作目录，打开「启用远程 Claude」并重载窗口。关闭开关并重载后，插件使用本机 CLI 和本机会话。
 
 | 配置 | 说明 | 默认 |
 | --- | --- | --- |

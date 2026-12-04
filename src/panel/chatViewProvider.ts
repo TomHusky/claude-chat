@@ -2113,7 +2113,7 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
         ? `\n请检查设置 claudeChat.claudePath，或确认 \`claude\` 在 PATH 中（终端里 \`claude --version\` 能跑通）。`
         : "";
       this.post(ctx, { kind: "error", message: remote
-        ? `初始化远端 Claude (${remote.host}) 失败：${raw}\n请检查 SSH 登录、远端 CLI 路径和工作目录。`
+        ? `初始化远端 Claude${remote.host ? ` (${remote.host})` : ""} 失败：${raw}\n可在侧栏齿轮中选择「SSH 一键授权」验证登录，或在「连接设置」中检查 CLI 路径和工作目录。`
         : `初始化 claude 失败: ${raw}${hint}` });
       ctx.proc = undefined;
       // A brand-new tab minted this sessionId but the CLI never created the

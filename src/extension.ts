@@ -3,6 +3,7 @@ import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 import { ChatViewProvider } from "./panel/chatViewProvider";
+import { authorizeSsh } from "./claude/sshAuthorization";
 
 /** 固定日志目录：~/.claude-chat/logs/claude-chat-YYYY-MM-DD.log（按天分文件）。
  *  VS Code 输出通道的落盘路径深埋且每次会话都变，用户/同事根本找不到——
@@ -55,6 +56,7 @@ export function activate(context: vscode.ExtensionContext): void {
   const output = teeOutput(vscode.window.createOutputChannel("Claude Chat"));
   output.appendLine(`[boot] ClaudeCopilot v${(context.extension.packageJSON as { version?: string }).version ?? "?"} 日志目录 ${LOG_DIR}`);
   const provider = new ChatViewProvider(context, output);
+  let authorization: Promise<void> | undefined;
 
   context.subscriptions.push(
     output,
@@ -77,10 +79,22 @@ export function activate(context: vscode.ExtensionContext): void {
     // 手动检查：只点亮侧边栏横幅（不直接弹安装确认），但保留结果反馈。
     // 真正的"下载并安装"确认统一由点击横幅触发，避免同时冒出两个入口。
     vscode.commands.registerCommand("claude-chat.checkUpdate", () => provider.checkForUpdate(true, false)),
-    vscode.commands.registerCommand("claude-chat.remoteConfig", () => vscode.commands.executeCommand("workbench.action.openGlobalSettings", {
-      query: "@id:claudeChat.remoteClaudeEnabled,claudeChat.remoteClaudeSshHost,claudeChat.remoteClaudeCwd,claudeChat.remoteClaudePath",
-      jsonEditor: false,
-    })),
+    vscode.commands.registerCommand("claude-chat.remoteConfig", async () => {
+      const configure = "$(settings-gear) 连接设置";
+      const authorize = "$(key) SSH 一键授权";
+      const action = await vscode.window.showQuickPick([configure, authorize], { title: "远端 Claude 设置" });
+      if (action === authorize) return vscode.commands.executeCommand("claude-chat.authorizeSsh");
+      if (action === configure) return vscode.commands.executeCommand("workbench.action.openGlobalSettings", {
+        query: "@id:claudeChat.remoteClaudeEnabled,claudeChat.remoteClaudeSshHost,claudeChat.remoteClaudeCwd,claudeChat.remoteClaudePath",
+        jsonEditor: false,
+      });
+    }),
+    vscode.commands.registerCommand("claude-chat.authorizeSsh", () => {
+      authorization ??= authorizeSsh().catch(error => {
+        void vscode.window.showErrorMessage(`SSH 一键授权失败：${error.message ?? error}`);
+      }).finally(() => { authorization = undefined; });
+      return authorization;
+    }),
     vscode.commands.registerCommand("claude-chat.notifyConfig", () => provider.showNotifyConfig()),
     vscode.commands.registerCommand("claude-chat.openLogs", () => {
       try {

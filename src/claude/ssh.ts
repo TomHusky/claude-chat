@@ -34,10 +34,18 @@ case "\${SHELL##*/}" in
 esac
 `;
 
-export function sshArgs(host: string, cwd: string, argv: string[], terminal = false): string[] {
+export function validateSshHost(host: string): void {
   if (!host || host.startsWith("-") || !/^[\w.@:[\]%-]+$/.test(host) || host.startsWith("@")) {
     throw new Error("请在远端 Claude 设置中填写 SSH 主机，例如 user@host 或 SSH 配置中的 Host 别名。");
   }
+}
+
+export function sshRemoteCommand(cwd: string, argv: string[]): string {
+  return ["/bin/sh", "-c", LOGIN, "claude-chat", cwd, ...argv].map(shellQuote).join(" ");
+}
+
+export function sshArgs(host: string, cwd: string, argv: string[], terminal = false): string[] {
+  validateSshHost(host);
   return [
     terminal ? "-tt" : "-T",
     "-o", "StrictHostKeyChecking=yes",
@@ -46,7 +54,7 @@ export function sshArgs(host: string, cwd: string, argv: string[], terminal = fa
     "-o", "ServerAliveCountMax=2",
     ...(terminal ? [] : ["-o", "BatchMode=yes"]),
     host,
-    ["/bin/sh", "-c", LOGIN, "claude-chat", cwd, ...argv].map(shellQuote).join(" "),
+    sshRemoteCommand(cwd, argv),
   ];
 }
 

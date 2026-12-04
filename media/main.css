@@ -1459,10 +1459,6 @@ body.vscode-high-contrast .askq-card .tool-name { color: #c586c0; } /* 1b hue; 6
 .composer-pick:hover { background: var(--vscode-toolbar-hoverBackground, rgba(128,128,128,.18)); border-color: var(--vscode-focusBorder); }
 .composer-pick .pick-emoji { display: inline-flex; align-items: center; opacity: .75; }
 .composer-pick .pick-emoji svg { width: 13px; height: 13px; display: block; }
-.folder-sync-btn:disabled { cursor: default; opacity: .65; }
-@media (prefers-reduced-motion: no-preference) {
-  .folder-sync-btn[aria-busy="true"] .pick-emoji { animation: cg-spin 1s linear infinite; }
-}
 .composer-pick .pick-caret { display: inline-flex; align-items: center; opacity: .55; }
 .composer-pick .pick-caret svg { width: 11px; height: 11px; display: block; }
 /* a hairline between "attach" and the state pickers */

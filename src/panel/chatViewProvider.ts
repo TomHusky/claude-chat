@@ -115,8 +115,6 @@ const ORIG_SCHEME = "claude-orig";
 const REMOTE_FILE_SCHEME = "claude-remote";
 /** workspaceState key: id of the last active session (restored on open). */
 const LAST_SESSION_KEY = "claudeChat.lastSession";
-const FOLDER_SYNC_TASK = "git暂存同步";
-const FOLDER_SYNC_SOURCE = "ClaudeCopilot";
 
 /** Everything that belongs to one chat tab: its own panel, process, transcript
  *  position, checkpoints. Each session lives in its OWN editor tab and its OWN
@@ -255,8 +253,6 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
   private layoutFixing = false; // guards re-entrancy while sliding a file group left
   private readonly origChanged = new vscode.EventEmitter<vscode.Uri>();
   private terminal?: vscode.Terminal;
-  private readonly canSyncFolders = process.platform === "darwin" && !vscode.env.remoteName;
-  private folderSyncRunning = false;
   // -- Prompt-cache prewarmer (big sessions) --
   // 预热记录必须跨窗口/跨 reload 持久化：放内存里的话，窗口每 reload 一次就重新
   // 预热一次，两个窗口还各预热各的——实测一个 16.7MB 的会话 75 分钟内被预热了
@@ -324,12 +320,6 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
       }),
       vscode.window.onDidCloseTerminal((t) => {
         if (t === this.terminal) this.terminal = undefined;
-      }),
-      vscode.tasks.onDidEndTaskProcess(({ execution, exitCode }) => {
-        if (this.isFolderSyncTask(execution.task)) this.reportFolderSync(exitCode);
-      }),
-      vscode.tasks.onDidEndTask(({ execution }) => {
-        if (this.isFolderSyncTask(execution.task)) this.setFolderSyncRunning(false);
       }),
       vscode.window.onDidChangeActiveTextEditor((ed) => {
         this.postActiveFile();
@@ -1059,7 +1049,6 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
           break;
         case "ready":
           ctx.ready = true;
-          if (this.canSyncFolders) this.post(ctx, { kind: "folder_sync", running: this.folderSyncRunning });
           this.post(ctx, {
             kind: "config",
             permissionMode: this.config().get<string>("permissionMode", "default"),
@@ -1089,9 +1078,6 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
           break;
         case "send":
           await this.handleSend(ctx, m.text, m.context, m.images, m.files);
-          break;
-        case "syncFolders":
-          await this.syncFolders();
           break;
         case "getSubagentOutput":
           await this.loadSubagentOutput(ctx, m.agentId, m.requestId);
@@ -1242,10 +1228,6 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
     }
   }
 
-  private isFolderSyncTask(task: vscode.Task): boolean {
-    return task.name === FOLDER_SYNC_TASK && task.source === FOLDER_SYNC_SOURCE;
-  }
-
   private async loadSubagentOutput(ctx: SessionCtx, agentId: string, requestId: number): Promise<void> {
     const sessionId = ctx.sessionId;
     let output = { text: "", completed: false };
@@ -1259,43 +1241,6 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
       }
     }
     if (ctx.sessionId === sessionId) this.post(ctx, { kind: "subagent_output", requestId, ...output, unavailable });
-  }
-
-  private setFolderSyncRunning(running: boolean): void {
-    this.folderSyncRunning = running;
-    for (const ctx of this.sessions) this.post(ctx, { kind: "folder_sync", running });
-  }
-
-  private reportFolderSync(exitCode: number | undefined): void {
-    if (exitCode === 0) void vscode.window.showInformationMessage("git暂存同步完成。");
-    else if (exitCode === 2) void vscode.window.showWarningMessage("部分仓库未同步。原因和备份位置见任务终端。");
-    else if (exitCode === 75) void vscode.window.showWarningMessage("已有双机文件同步任务正在运行。");
-    else if (exitCode !== undefined) void vscode.window.showErrorMessage("git暂存同步未完成。详情见任务终端。");
-  }
-
-  private async syncFolders(): Promise<void> {
-    if (!this.canSyncFolders || this.folderSyncRunning) return;
-    this.setFolderSyncRunning(true);
-    try {
-      const action = await vscode.window.showWarningMessage(
-        "从远端 Mac 同步 Git 状态到本机？",
-        { modal: true, detail: "将以远端 project、lwj 下的仓库为准，覆盖本机对应仓库的分支、暂存区和工作文件，包括本机独有的未忽略文件。被覆盖或移除的内容会备份，路径见任务终端。" },
-        "开始同步",
-      );
-      if (action !== "开始同步") {
-        this.setFolderSyncRunning(false);
-        return;
-      }
-      const task = new vscode.Task(
-        { type: "process" }, vscode.TaskScope.Workspace, FOLDER_SYNC_TASK, FOLDER_SYNC_SOURCE,
-        new vscode.ProcessExecution("/usr/bin/python3", ["-u", this.context.asAbsolutePath("resources/git_stage_sync.py")], { cwd: os.homedir() }),
-      );
-      task.presentationOptions = { reveal: vscode.TaskRevealKind.Always, panel: vscode.TaskPanelKind.Dedicated, clear: true, echo: false, showReuseMessage: false };
-      await vscode.tasks.executeTask(task);
-    } catch (error) {
-      this.setFolderSyncRunning(false);
-      void vscode.window.showErrorMessage(`无法启动 git暂存同步。${error instanceof Error ? error.message : String(error)}`);
-    }
   }
 
   /** On a chat panel's webview load, render its session (or last/blank). */
@@ -4030,7 +3975,6 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
         <div class="composer-bottom">
           <div class="composer-tools">
             <button id="btn-attach-file" class="composer-btn" title="附加文件/目录到会话">${ICONS.attach}</button>
-            ${this.canSyncFolders ? `<button id="btn-sync-folders" class="composer-pick folder-sync-btn" aria-label="git暂存同步" title="以远端 Mac 为准，同步 project 和 lwj 仓库的分支、暂存区和工作区到本机"><span class="pick-emoji" aria-hidden="true">${ICONS.update}</span><span class="pick-label">git暂存同步</span></button>` : ""}
             <span class="composer-sep"></span>
             <button id="model-trigger" class="composer-pick" title="选择模型"><span class="pick-emoji">${ICONS.model}</span><span id="model-label" class="pick-label">默认模型</span><span class="pick-caret">${ICONS.chevron}</span></button>
             <button id="mode-trigger" class="composer-pick" title="选择模式"><span id="mode-icon" class="pick-emoji"></span><span id="mode-label" class="pick-label"></span><span class="pick-caret">${ICONS.chevron}</span></button>

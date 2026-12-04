@@ -106,7 +106,6 @@ export type ToWebview =
   | { kind: "context_added"; label: string; text: string }
   | { kind: "active_file"; path: string | null }
   | { kind: "attach_files"; paths: string[] }
-  | { kind: "folder_sync"; running: boolean }
   | { kind: "changed_files"; files: ChangedFile[]; totalAdded: number; totalRemoved: number }
   // ---- 推送通知配置面板 ----
   | { kind: "notify_config"; webhook: string; minSec: number }
@@ -242,7 +241,6 @@ export type FromWebview =
   | { type: "setEffort"; effort: string }
   | { type: "addContext" }
   | { type: "pickFiles" }
-  | { type: "syncFolders" }
   | { type: "getSubagentOutput"; agentId: string; requestId: number }
   | { type: "openDiff"; path: string }
   | { type: "acceptFile"; path: string }

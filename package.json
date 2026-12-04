@@ -2,7 +2,7 @@
   "name": "claude-chat",
   "displayName": "ClaudeCopilot",
   "description": "Copilot-style chat panel powered by Claude Code CLI, locally or through Herdr",
-  "version": "0.1.395",
+  "version": "0.1.397",
   "publisher": "local",
   "icon": "media/icon.png",
   "license": "MIT",

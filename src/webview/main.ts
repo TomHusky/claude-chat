@@ -117,8 +117,6 @@ const messagesEl = $("messages");
 const inputEl = $<HTMLTextAreaElement>("input");
 const sendBtn = $<HTMLButtonElement>("btn-send");
 const stopBtn = $<HTMLButtonElement>("btn-stop");
-const folderSyncBtn = document.querySelector<HTMLButtonElement>("#btn-sync-folders");
-const folderSyncLabel = folderSyncBtn?.querySelector(".pick-label");
 const queueHint = $("queue-hint");
 const PLACEHOLDER_IDLE = inputEl.placeholder;
 const PLACEHOLDER_BUSY = "任务进行中 · 回车将内容加入等待队列";
@@ -1005,14 +1003,6 @@ window.addEventListener("message", (ev: MessageEvent<ToWebview>) => {
       break;
     case "usage":
       renderUsage(m.sessionPct, m.sessionReset, m.weekPct, m.weekReset, m.weekModelPct, m.weekModelName);
-      break;
-    case "folder_sync":
-      if (folderSyncBtn && folderSyncLabel) {
-        folderSyncBtn.disabled = m.running;
-        folderSyncBtn.setAttribute("aria-busy", String(m.running));
-        folderSyncLabel.textContent = m.running ? "同步中…" : "git暂存同步";
-        refitComposer();
-      }
       break;
     case "compacting":
       compacting = true;
@@ -3636,7 +3626,6 @@ document.addEventListener("keydown", (e) => {
   if (e.key === "Escape") closePickers();
 });
 $("btn-attach-file").onclick = () => send({ type: "pickFiles" });
-folderSyncBtn?.addEventListener("click", () => send({ type: "syncFolders" }));
 cfHeader.onclick = (e) => {
   const btn = (e.target as HTMLElement).closest("[data-cf]") as HTMLElement | null;
   if (btn) {

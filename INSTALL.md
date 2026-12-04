@@ -6,11 +6,11 @@
 ## 前置条件
 
 1. 已安装 **VS Code**（或 Cursor 等兼容编辑器）。
-2. 本机已安装并登录 **`claude` CLI**（Claude Code），建议 2.1.x 及以上。验证：
+2. 在运行 Claude 的机器上安装并登录 **`claude` CLI**（Claude Code），建议 2.1.x 及以上。验证：
    ```bash
    claude --version
    ```
-   插件不需要 API Key，它通过官方 `@anthropic-ai/claude-agent-sdk` 驱动这个本地 CLI，鉴权与计费和你在终端里敲 `claude` 完全一致。
+   插件通过官方 `@anthropic-ai/claude-agent-sdk` 驱动 CLI，沿用该机器上的登录和计费。远端模式的步骤见 [README 配置项](README.md#配置项)。
 
 ## 一键安装（推荐）
 
@@ -57,7 +57,7 @@ code --install-extension claude-chat-*.vsix --force
 ## 出问题时
 
 - 日志固定在 **`~/.claude-chat/logs/`**（按天分文件，保留 7 天）。命令面板 `Claude: 打开日志文件夹` 直接打开；反馈问题时把当天的 `.log` 发出来。
-- 先确认 `claude` CLI 本身正常：终端里 `claude --version`、随便对话一句。插件的所有请求都由这个本地 CLI 发出，它不通插件必然不通。
+- 先在运行 Claude 的机器上执行 `claude --version`，再在 Claude CLI 发一条消息。远端模式还需要确认系统 SSH 能用密钥或 SSH Agent 登录。
 
 ## 卸载
 

@@ -1,8 +1,8 @@
 {
   "name": "claude-chat",
   "displayName": "ClaudeCopilot",
-  "description": "Copilot-style chat panel powered by Claude Code CLI, locally or through Herdr",
-  "version": "0.1.397",
+  "description": "Copilot-style chat panel powered by Claude Code CLI, locally or over SSH",
+  "version": "0.1.398",
   "publisher": "local",
   "icon": "media/icon.png",
   "license": "MIT",
@@ -177,29 +177,29 @@
           "default": "claude",
           "description": "Path to the `claude` CLI executable. Use an absolute path if it is not on your PATH."
         },
-        "claudeChat.remoteClaudeMachine": {
+        "claudeChat.remoteClaudeEnabled": {
+          "type": "boolean",
+          "default": false,
+          "scope": "machine",
+          "description": "启用远程 Claude。开启时通过系统 SSH 使用远端 Claude CLI，关闭时使用本机 CLI。修改后重新加载窗口。"
+        },
+        "claudeChat.remoteClaudeSshHost": {
           "type": "string",
           "default": "",
           "scope": "machine",
-          "markdownDescription": "Herdr 已添加的远端机器名称。填写后，原 ClaudeCopilot 聊天面板使用该机器的 Claude CLI。留空使用本机。修改后重新加载窗口。"
+          "markdownDescription": "SSH 主机，可填写 `user@host` 或 SSH 配置中的 `Host` 别名。插件使用系统 SSH 客户端，需要已确认主机指纹且可通过密钥或 SSH Agent 登录。修改后重新加载窗口。"
         },
         "claudeChat.remoteClaudeCwd": {
           "type": "string",
           "default": "",
           "scope": "machine-overridable",
-          "description": "远端 Claude CLI 的工作目录。填写远端绝对路径，留空使用远端用户目录。"
+          "description": "远端 Claude CLI 的工作目录。填写远端绝对路径，留空使用远端用户目录。修改后重新加载窗口。"
         },
         "claudeChat.remoteClaudePath": {
           "type": "string",
           "default": "claude",
           "scope": "machine",
-          "markdownDescription": "远端的 `claude` 可执行文件。远端 Herdr 的 PATH 找不到时填写远端绝对路径。"
-        },
-        "claudeChat.herdrCorePath": {
-          "type": "string",
-          "default": "",
-          "scope": "machine",
-          "markdownDescription": "本机 `herdr-core` 可执行文件的绝对路径。留空时从 Herdr 的默认安装位置和 PATH 查找。"
+          "markdownDescription": "远端的 `claude` 可执行文件。远端 PATH 找不到时填写远端绝对路径。修改后重新加载窗口。"
         },
         "claudeChat.model": {
           "type": "string",

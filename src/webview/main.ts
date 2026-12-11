@@ -2761,7 +2761,9 @@ function handleSlashCommand(payload: QueueItem): boolean {
         return true;
       }
       const key = arg.toLowerCase();
-      const hit = MODELS.find((m) => m.id.toLowerCase() === key || m.short.toLowerCase() === key);
+      const hit = MODELS.find((m) => m.id === key)
+        ?? MODELS.flatMap((m) => m.versions ?? []).find((v) => v.id === key || v.label.toLowerCase() === key)
+        ?? MODELS.find((m) => m.short.toLowerCase() === key);
       if (!hit) {
         appendNotice(`未知模型「${arg}」。可选：${MODELS.map((m) => m.id || "默认").join(" / ")}`, "error");
         return true;
@@ -3397,17 +3399,20 @@ const MODES = [
   // back to MODES[0] would label the most dangerous mode "发送前确认".
   { id: "bypassPermissions", icon: ICONS.bypassPermissions, title: "绕过权限", desc: "跳过所有权限检查（危险）" },
 ];
-/** versions：该家族可选的版本，首项是当前版本（沿用别名 id），其余用完整模型 ID
+/** versions：该家族可选的版本，首项对应家族行，其余可使用 CLI 别名或完整模型 ID
  *  （CLI 直接认）；date 为发布月份——官网只公布退役日期，但承诺发布后至少一年才
  *  退役，用已知发布日的 Sonnet 4.5 / Haiku 4.5 核对退役日减一年正好吻合，据此反推。
  *  Haiku 只有 4.5 在役，没有历史版本。 */
 const MODELS: { id: string; label: string; short: string; desc: string; versions?: { id: string; label: string; date: string }[] }[] = [
   { id: "", label: "默认模型", short: "默认", desc: "使用 CLI 默认模型" },
-  // id 用 CLI 别名（fable/opus/…），CLI 升级后自动指向该系最新模型；label 跟随
-  // 当前线上版本手动更新（对齐 platform.claude.com 模型总览）。
   {
-    id: "fable", label: "Claude Fable 5.1", short: "Fable", desc: "最强 · 深度推理与长程任务",
-    versions: [{ id: "fable", label: "Fable 5.1", date: "" }, { id: "claude-fable-5", label: "Fable 5", date: "2026-06" }],
+    id: "claude-fable-5-2", label: "Claude Fable 5.2", short: "Fable", desc: "深度推理与长程任务",
+    versions: [
+      { id: "claude-fable-5-2", label: "Fable 5.2", date: "" },
+      { id: "claude-fable-5-1", label: "Fable 5.1", date: "2026-09" },
+      { id: "claude-fable-5", label: "Fable 5", date: "2026-06" },
+      { id: "fable", label: "Fable（跟随 CLI）", date: "" },
+    ],
   },
   {
     id: "opus", label: "Claude Opus 5.5", short: "Opus", desc: "长程编码 · 企业级任务",

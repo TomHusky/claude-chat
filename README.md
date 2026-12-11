@@ -63,7 +63,7 @@ code --install-extension release/claude-chat.vsix --force
 
 ### 扩展能力
 
-- **远端 Claude CLI**：通过 macOS 或 Windows 的系统 SSH 客户端连接远端机器，继续使用原聊天面板。
+- **远端 Claude CLI**：通过 macOS 或 Windows 的系统 SSH 客户端连接远端机器。刷新会话列表时，只同步当前远端工作目录最近更新的 20 个会话。已缓存的更早会话仍可打开，打开时单独同步该会话的完整记录。
 - **任务推送**：长任务跑完向 webhook（飞书 / 企微 / 钉钉群机器人）推通知，耗时超过阈值即推；Claude 停下来等你输入（工具授权 / 选项提问）且你离开超过同一阈值时，也推一条「等你输入」提醒（后台会话同样生效）。标题栏铃铛或命令 `Claude: 任务推送配置` 打开配置页，可发测试消息
 - **插件更新**：每 3 小时自动检测新版本，侧边栏亮起「发现新版本 · 点击更新」横幅，一键下载安装；也可命令面板 `Claude: 检查更新`
 
@@ -95,7 +95,7 @@ code --install-extension release/claude-chat.vsix --force
 
 ### 模型与模式
 
-- **模型**：输入框下方选择器可选 Fable 5.1 / Opus 5.5 / Sonnet 5 / Haiku 4.5，家族行用 CLI 别名跟随最新；Fable / Opus / Sonnet 行右侧「›」弹出历史版本子菜单（如 Opus 5 / 4.8 / 4.7 / 4.6 / 4.5），热切换不重启进程
+- **模型**：在输入框下方选择 Fable 5.2，或输入 `/model claude-fable-5-2`。点 Fable 行右侧的「›」可选 5.1、5 或跟随 CLI 的 `fable` 别名。选择器也支持 Opus 5.5、Sonnet 5 和 Haiku 4.5，切换后下一轮生效。
 - **思考强度**：`low` / `medium` / `high` / `xhigh` / `max`
 - **权限模式**：`default`（逐个确认）/ `acceptEdits`（自动应用文件编辑）/ `plan`（先规划）/ `auto`（CLI 自动判定）/ `bypassPermissions`（全部放行，危险）
 
@@ -109,7 +109,7 @@ code --install-extension release/claude-chat.vsix --force
 
 远端机器需要启用 SSH、安装 `python3`，并登录 Claude CLI。
 
-1. 在 ClaudeCopilot 侧栏点齿轮，选择「SSH 一键授权」。已有 SSH 主机设置时会直接使用，也可以按提示填写 `user@host` 或 SSH 配置中的 `Host` 别名。
+1. 在 ClaudeCopilot 侧栏点齿轮，选择「SSH 一键授权」。填写 `user@host` 可直接指定远端账号。只填 IP、主机名或 SSH 别名时，插件会读取 SSH 配置。如果解析出的账号与本机默认账号相同，会先提示输入远端用户名。免密验证成功后，输入的用户名会随主机地址一起保存。
 2. 如果 SSH 已能免密登录，插件会直接提示验证成功。首次授权时，在 VS Code 终端按系统 SSH 提示核对主机指纹、登录远端账号。插件使用本机 SSH 配置的公钥；缺少默认密钥时会创建 Ed25519 密钥，然后将公钥添加到远端账号的 `~/.ssh/authorized_keys`，再验证免密登录。私钥设有口令时，需要先将它加入 SSH Agent。
 3. 回到齿轮的「连接设置」，填写远端工作目录，打开「启用远程 Claude」并重载窗口。关闭开关并重载后，插件使用本机 CLI 和本机会话。
 

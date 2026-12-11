@@ -2,7 +2,7 @@
   "name": "claude-chat",
   "displayName": "ClaudeCopilot",
   "description": "Copilot-style chat panel powered by Claude Code CLI, locally or over SSH",
-  "version": "0.1.399",
+  "version": "0.1.401",
   "publisher": "local",
   "icon": "media/icon.png",
   "license": "MIT",
@@ -191,7 +191,7 @@
           "type": "string",
           "default": "",
           "scope": "machine",
-          "markdownDescription": "可填写 `user@host` 或 SSH 配置中的 `Host` 别名。首次连接时，在 ClaudeCopilot 侧栏齿轮中选择「SSH 一键授权」。修改主机后重新加载窗口。"
+          "markdownDescription": "可填写 `user@host`、主机地址或 SSH 配置中的 `Host` 别名。侧栏齿轮中的「SSH 一键授权」会在用户名不明确时提示输入远端账号。修改连接设置后重新加载窗口。"
         },
         "claudeChat.remoteClaudeCwd": {
           "type": "string",

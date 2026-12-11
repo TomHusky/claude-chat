@@ -833,7 +833,8 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
    *  its OWN conversation — and duplicates (two tabs on one session would mean
    *  two --resume processes appending to one transcript) become blank tabs. */
   async revivePanel(panel: vscode.WebviewPanel, sessionId?: string): Promise<void> {
-    await this.remote?.sync().catch((err) => this.output.appendLine(`[remote sessions] ${String(err)}`));
+    const restoreId = sessionId ?? this.context.workspaceState.get<string>(this.lastSessionKey);
+    if (restoreId) await this.remote?.syncSession(restoreId).catch((err) => this.output.appendLine(`[remote sessions] ${String(err)}`));
     let sid = sessionId && this.store.findFile(sessionId) ? sessionId : undefined;
     if (sid) {
       for (const other of this.sessions) {
@@ -920,8 +921,8 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
 
   /** Open the chat panel (compat command). Opens the last session, or a new one. */
   async openInEditor(): Promise<void> {
-    await this.remote?.sync().catch((err) => this.output.appendLine(`[remote sessions] ${String(err)}`));
     const last = this.context.workspaceState.get<string>(this.lastSessionKey);
+    if (last) await this.remote?.syncSession(last).catch((err) => this.output.appendLine(`[remote sessions] ${String(err)}`));
     await this.openSession(last && this.store.findFile(last) ? last : undefined);
   }
 
@@ -1058,7 +1059,7 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
             effort: this.config().get<string>("effort", ""),
             modEnterToSend: this.config().get<boolean>("modEnterToSend", false),
           });
-          if (this.remote && ctx.sessionId) await this.remote.sync();
+          if (this.remote && ctx.sessionId) await this.remote.syncSession(ctx.sessionId);
           this.loadCtxSession(ctx);
           this.postActiveFile();
           if (ctx.pendingContext) {
@@ -1346,7 +1347,7 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
     let attached = context;
     const mySeq = (ctx.sendSeq = (ctx.sendSeq ?? 0) + 1);
     if (ctx.sessionId && this.remote) {
-      try { await this.remote.sync(); } catch (err) {
+      try { await this.remote.syncSession(ctx.sessionId); } catch (err) {
         this.post(ctx, { kind: "error", message: `无法读取远端会话：${String(err)}` });
         this.post(ctx, { kind: "busy", busy: false });
         return;
@@ -1783,7 +1784,7 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
       const info = await getSessionInfo(ctx.sessionId, storage).catch(() => undefined);
       const title = info?.customTitle ?? info?.summary;
       newId = (await forkSession(ctx.sessionId, { ...storage, upToMessageId: leaf, ...(title ? { title } : {}) })).sessionId;
-      await this.remote?.sync();
+      await this.remote?.syncSession(newId);
     } catch (err) {
       this.output.appendLine(`[fork] ${String(err)}`);
       this.post(ctx, { kind: "error", message: `派生失败：${String(err)}` });
@@ -1884,7 +1885,7 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
     const info = await getSessionInfo(oldId, storage).catch(() => undefined);
     const title = info?.customTitle ?? info?.summary;
     const newId = (await forkSession(oldId, { ...storage, upToMessageId: leaf, ...(title ? { title } : {}) })).sessionId;
-    await this.remote?.sync();
+    await this.remote?.syncSession(newId);
     const result = await this.cpRestore(ctx, checkpointId, cutLine);
     if (!result) {
       if (this.remote) await this.remote.delete(newId);

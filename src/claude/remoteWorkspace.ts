@@ -11,7 +11,7 @@ import type { SessionSyncProgress, SubagentOutput } from "../shared";
 import { SUBAGENT_TAIL_BYTES, subagentTranscriptOutput } from "./subagents";
 
 const FILES = String.raw`
-import base64, gzip, json, os, re, shutil, sys
+import base64, gzip, heapq, json, os, re, shutil, stat, sys
 
 op, a = json.loads(sys.stdin.buffer.readline())
 root = os.environ.get('CLAUDE_CONFIG_DIR') or os.path.expanduser('~/.claude')
@@ -47,21 +47,28 @@ def snapshot(p, limit):
 
 if op == 'list':
     items = {}
-    for folder in projects:
-        if not os.path.isdir(folder):
-            continue
-        for f in os.scandir(folder):
-            if not f.name.endswith('.jsonl') or not re.fullmatch('[a-zA-Z0-9-]+', f.name[:-6]):
+    def record(sid, path):
+        try:
+            info = os.stat(path)
+        except FileNotFoundError:
+            return
+        if stat.S_ISREG(info.st_mode):
+            items[sid] = {'id': sid, 'size': info.st_size, 'mtime': info.st_mtime_ns // 1000000,
+                          'inode': str(info.st_ino)}
+
+    if a.get('id'):
+        record(a['id'], transcript(a['id']))
+    else:
+        for folder in projects:
+            if not os.path.isdir(folder):
                 continue
-            try:
-                if not f.is_file():
-                    continue
-                stat = f.stat()
-                items.setdefault(f.name[:-6], {'id': f.name[:-6], 'size': stat.st_size,
-                                 'mtime': stat.st_mtime_ns // 1000000, 'inode': str(stat.st_ino)})
-            except FileNotFoundError:
-                pass
-    result = {'cwd': cwd, 'items': list(items.values())}
+            with os.scandir(folder) as files:
+                for f in files:
+                    sid = f.name[:-6]
+                    if f.name.endswith('.jsonl') and sid not in items and re.fullmatch('[a-zA-Z0-9-]+', sid):
+                        record(sid, f.path)
+    recent = heapq.nsmallest(a['limit'], items.values(), key=lambda item: (-item['mtime'], item['id']))
+    result = {'cwd': cwd, 'items': recent, 'missing': [sid for sid in a['cachedIds'] if sid not in items]}
 elif op in ('transcript', 'stream-transcript'):
     with open(transcript(a['id']), 'rb') as f:
         check_transcript(f, a)
@@ -146,6 +153,7 @@ print(json.dumps(result, ensure_ascii=False))
 interface Transcript { id: string; size: number; mtime: number; inode: string }
 interface CachedTranscript extends Transcript { localInode: number }
 export type RemoteSnapshot = { text: string | null } | { skipped: true };
+const RECENT_SESSION_LIMIT = 20;
 const TRANSCRIPT_CHUNK_BYTES = 3 << 20;
 const TRANSCRIPT_READ_CONCURRENCY = 3;
 
@@ -155,6 +163,7 @@ export class RemoteWorkspace {
   readonly sshPath = systemSshPath();
   private readonly commands = new Set<ChildProcess>();
   private syncing?: Promise<void>;
+  private cacheUpdates: Promise<void> = Promise.resolve();
   private progress: SessionSyncProgress = { phase: "idle" };
   private onSyncProgress?: (progress: SessionSyncProgress) => void;
   private disposed = false;
@@ -236,16 +245,13 @@ export class RemoteWorkspace {
 
   async rename(id: string, title: string): Promise<void> {
     await this.append(id, [{ type: "custom-title", sessionId: id, customTitle: title }], false);
-    // A refresh already in progress may have listed the file before the append.
-    await this.syncing?.catch(() => undefined);
-    await this.sync();
+    await this.syncSession(id);
   }
 
   async delete(id: string): Promise<void> {
     await this.call("delete", { id });
     // A download started before the remote deletion may still be committing its local copy.
-    await this.syncing?.catch(() => undefined);
-    await this.removeCachedTranscript(id);
+    await this.queueCacheUpdate(() => this.removeCachedTranscript(id));
   }
 
   /** The SDK forks the parent chain with fresh UUIDs. Only its transcript adapter is remote. */
@@ -266,7 +272,7 @@ export class RemoteWorkspace {
       return this.syncing;
     }
     this.setSyncProgress({ phase: "listing" });
-    this.syncing = this.syncFiles().then(
+    this.syncing = this.queueCacheUpdate(() => this.syncFiles()).then(
       () => this.setSyncProgress({ phase: "idle" }),
       (error) => {
         this.setSyncProgress({ phase: "error" });
@@ -277,6 +283,18 @@ export class RemoteWorkspace {
       this.onSyncProgress = undefined;
     });
     return this.syncing;
+  }
+
+  syncSession(id: string): Promise<void> {
+    if (!/^[a-zA-Z0-9-]+$/.test(id)) return Promise.reject(new Error("无效的会话 ID"));
+    return this.queueCacheUpdate(() => this.syncFiles(id));
+  }
+
+  // List refreshes, individual transcript reads and deletions share the same mirror.
+  private queueCacheUpdate(update: () => Promise<void>): Promise<void> {
+    const pending = this.cacheUpdates.then(update);
+    this.cacheUpdates = pending.catch(() => undefined);
+    return pending;
   }
 
   private setSyncProgress(progress: SessionSyncProgress): void {
@@ -411,15 +429,20 @@ export class RemoteWorkspace {
     ]);
   }
 
-  private async syncFiles(): Promise<void> {
+  private async syncFiles(sessionId?: string): Promise<void> {
     const cachedIds = new Set<string>();
-    for (const name of await fs.promises.readdir(this.mirrorDir)) {
-      const match = /^([a-zA-Z0-9-]+)\.jsonl(?:\.meta)?$/.exec(name);
-      if (match) cachedIds.add(match[1]);
+    if (sessionId) {
+      cachedIds.add(sessionId);
+    } else {
+      for (const name of await fs.promises.readdir(this.mirrorDir)) {
+        const match = /^([a-zA-Z0-9-]+)\.jsonl(?:\.meta)?$/.exec(name);
+        if (match) cachedIds.add(match[1]);
+      }
     }
-    const { cwd, items } = await this.call<{ cwd: string; items: Transcript[] }>("list", {});
+    const { cwd, items, missing } = await this.call<{ cwd: string; items: Transcript[]; missing: string[] }>(
+      "list", { id: sessionId, limit: RECENT_SESSION_LIMIT, cachedIds: [...cachedIds] },
+    );
     this.cwd = cwd;
-    const seen = new Set(items.map((item) => item.id));
     const downloads: { item: Transcript; start: number; localInode?: number }[] = [];
     for (const item of items) {
       const previous = await this.readCachedTranscript(item.id);
@@ -432,9 +455,9 @@ export class RemoteWorkspace {
     let receivedBytes = 0;
     const reportBytes = (bytes: number) => {
       receivedBytes += bytes;
-      this.setSyncProgress({ phase: "downloading", receivedBytes, totalBytes });
+      if (!sessionId) this.setSyncProgress({ phase: "downloading", receivedBytes, totalBytes });
     };
-    if (totalBytes > 0) this.setSyncProgress({ phase: "downloading", receivedBytes, totalBytes });
+    if (totalBytes > 0) reportBytes(0);
     for (const { item, start, localInode } of downloads) {
       if (this.disposed) return;
       const file = path.join(this.mirrorDir, `${item.id}.jsonl`);
@@ -489,8 +512,9 @@ export class RemoteWorkspace {
         ]);
       }
     }
-    for (const id of cachedIds) {
-      if (!seen.has(id)) await this.removeCachedTranscript(id);
+    // Keep older cached sessions available until the remote file is actually gone.
+    for (const id of missing) {
+      if (cachedIds.has(id)) await this.removeCachedTranscript(id);
     }
   }
 }

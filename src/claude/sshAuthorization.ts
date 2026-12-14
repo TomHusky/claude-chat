@@ -4,39 +4,42 @@ import * as os from "node:os";
 import * as path from "node:path";
 import { promisify } from "node:util";
 import * as vscode from "vscode";
-import { sshRemoteCommand, systemSshPath, validateSshHost } from "./ssh";
+import { formatSshTarget, parseSshTarget, sshRemoteCommand, sshTargetLabel, systemSshPath, type SshTarget } from "./ssh";
 
 const run = promisify(execFile);
 const probeOptions = ["-T", "-o", "ControlPath=none", "-o", "ClearAllForwardings=yes", "-o", "ConnectTimeout=10"];
 
-async function authorizationHost(address: string): Promise<string | undefined> {
-  validateSshHost(address);
-  if (address.includes("@")) return address;
+const targetArgs = (target: SshTarget) => [...target.options, target.destination];
+
+async function authorizationHost(address: string): Promise<SshTarget | undefined> {
+  const target = parseSshTarget(address);
+  const { destination, options } = target;
+  if (destination.includes("@") || options.includes("-l") || options.some(o => /^User=/i.test(o))) return target;
 
   // ssh -G includes the local fallback even when no User directive matched.
   // Ask once if the effective user is indistinguishable from that fallback.
   const ssh = systemSshPath();
-  const readUser = async (options: string[]) => {
-    const { stdout } = await run(ssh, ["-G", ...options, address], { timeout: 10000 });
+  const readUser = async (extra: string[]) => {
+    const { stdout } = await run(ssh, ["-G", ...extra, ...targetArgs(target)], { timeout: 10000 });
     return /^user[ \t]+(.+)$/im.exec(stdout)?.[1].trim();
   };
   const [user, defaultUser] = await Promise.all([
     readUser([]), readUser(["-F", "none"]).catch(() => undefined),
   ]);
-  if (user && defaultUser && user !== defaultUser) return address;
+  if (user && defaultUser && user !== defaultUser) return target;
 
   const username = await vscode.window.showInputBox({
     title: "SSH 一键授权 · 远端用户名",
-    prompt: `请输入你用来登录 ${address} 的远端账号名`,
+    prompt: `请输入你用来登录 ${sshTargetLabel(target)} 的远端账号名`,
     ignoreFocusOut: true,
     validateInput: value => /^[\w.][\w.-]*$/.test(value.trim()) ? undefined : "请输入远端用户名，例如 alice",
   });
-  return username ? `${username.trim()}@${address}` : undefined;
+  return username ? { destination: `${username.trim()}@${destination}`, options } : undefined;
 }
 
-async function checkLogin(host: string): Promise<void> {
+async function checkLogin(target: SshTarget): Promise<void> {
   try {
-    const { stdout } = await run(systemSshPath(), [...probeOptions, "-o", "BatchMode=yes", "-o", "StrictHostKeyChecking=yes", host, "echo claude-chat-ssh-ok"], {
+    const { stdout } = await run(systemSshPath(), [...probeOptions, "-o", "BatchMode=yes", "-o", "StrictHostKeyChecking=yes", ...targetArgs(target), "echo claude-chat-ssh-ok"], {
       timeout: 20000, env: { ...process.env, LC_ALL: "C" },
     });
     if (!stdout.trimEnd().endsWith("claude-chat-ssh-ok")) throw new Error("远端账号未能执行插件的 SSH 验证命令。");
@@ -51,10 +54,10 @@ async function exists(file: string): Promise<boolean> {
   catch (error) { if ((error as NodeJS.ErrnoException).code === "ENOENT") return false; throw error; }
 }
 
-async function publicKeyForHost(host: string): Promise<string> {
+async function publicKeyForHost(target: SshTarget): Promise<string> {
   const ssh = systemSshPath();
   const keygen = path.join(path.dirname(ssh), process.platform === "win32" ? "ssh-keygen.exe" : "ssh-keygen");
-  const { stdout } = await run(ssh, ["-G", host]);
+  const { stdout } = await run(ssh, ["-G", ...targetArgs(target)]);
   const home = os.homedir();
   const files = stdout.split(/\r?\n/).filter(line => line.startsWith("identityfile ")).map(line => {
     const file = line.slice("identityfile ".length).replace(/^"(.*)"$/, "$1");
@@ -113,11 +116,12 @@ with os.fdopen(os.open(os.path.join(folder, 'authorized_keys'), os.O_RDWR | os.O
         keys.write(key + b' ClaudeCopilot\n')
 `;
 
-async function installPublicKey(host: string, key: string): Promise<void> {
+async function installPublicKey(target: SshTarget, key: string): Promise<void> {
+  const host = sshTargetLabel(target);
   const terminal = vscode.window.createTerminal({
     name: `SSH 授权 · ${host}`,
     shellPath: systemSshPath(),
-    shellArgs: [...probeOptions, "-o", "StrictHostKeyChecking=ask", "-o", "BatchMode=no", host,
+    shellArgs: [...probeOptions, "-o", "StrictHostKeyChecking=ask", "-o", "BatchMode=no", ...targetArgs(target),
       sshRemoteCommand("", ["python3", "-c", INSTALL_KEY, key])],
     cwd: os.homedir(), isTransient: true,
     message: `正在授权 ${host}。按系统 SSH 提示登录，输入密码时终端不会显示字符。`,
@@ -137,28 +141,31 @@ export async function authorizeSsh(): Promise<void> {
   const config = vscode.workspace.getConfiguration("claudeChat");
   const configured = config.get("remoteClaudeSshHost", "").trim();
   const address = configured || (await vscode.window.showInputBox({
-    title: "SSH 一键授权", prompt: "输入远端主机地址、user@host 或 SSH 配置中的 Host 别名", ignoreFocusOut: true,
+    title: "SSH 一键授权", prompt: "输入 user@host、user@host:端口、SSH 配置中的 Host 别名，或粘贴整条 ssh 命令", ignoreFocusOut: true,
   }))?.trim();
   if (!address) return;
-  const host = await authorizationHost(address);
-  if (!host) return;
+  const target = await authorizationHost(address);
+  if (!target) return;
+  // Keep what the user typed unless the username had to be added.
+  const setting = target.destination === parseSshTarget(address).destination ? address : formatSshTarget(target);
+  const host = sshTargetLabel(target);
   await vscode.window.withProgress({ location: vscode.ProgressLocation.Notification, title: `SSH 授权 · ${host}` }, async progress => {
     progress.report({ message: "检查免密登录…" });
     try {
-      await checkLogin(host);
+      await checkLogin(target);
     } catch (error) {
       const message = (error as Error).message;
       if (/REMOTE HOST IDENTIFICATION HAS CHANGED|REVOKED HOST KEY/i.test(message) ||
           !/permission denied|host key verification failed|authentication failed/i.test(message)) throw error;
-      const key = await publicKeyForHost(host);
+      const key = await publicKeyForHost(target);
       progress.report({ message: "请在终端按 SSH 提示确认主机指纹或登录远端账号。" });
-      await installPublicKey(host, key);
-      try { await checkLogin(host); }
+      await installPublicKey(target, key);
+      try { await checkLogin(target); }
       catch (failure) { throw new Error(`公钥已处理，免密登录验证失败。若私钥设有口令，请先将它加入 SSH Agent。\n${(failure as Error).message}`); }
     }
   });
-  const targetChanged = host !== configured;
-  if (targetChanged) await config.update("remoteClaudeSshHost", host, vscode.ConfigurationTarget.Global);
+  const targetChanged = setting !== configured;
+  if (targetChanged) await config.update("remoteClaudeSshHost", setting, vscode.ConfigurationTarget.Global);
   if (targetChanged && config.get("remoteClaudeEnabled", false)) {
     const choice = await vscode.window.showInformationMessage(`已验证 ${host} 的 SSH 免密登录。重载窗口后使用新的 SSH 连接设置。`, "重新加载");
     if (choice) await vscode.commands.executeCommand("workbench.action.reloadWindow");
